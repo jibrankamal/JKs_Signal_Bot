@@ -1,0 +1,35 @@
+name: JK Signal Scan
+
+on:
+  schedule:
+    - cron: "3 * * * *"        # every hour at minute 03 (UTC). 4H candles are picked up at 00/04/08/12/16/20 UTC
+  workflow_dispatch:            # manual "Run workflow" button (used for testing)
+
+concurrency:
+  group: jk-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Scan all WEEX USDT-M futures
+        run: python jk_bot.py --once
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DATA_SOURCE: weex
+          # manual run = scan the last closed candle of every timeframe + send a "scan done" message
+          ONCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && '999999' || '1800' }}
+          SCAN_SUMMARY: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
