@@ -40,6 +40,7 @@ TELEGRAM_CHAT_ID = os.environ.get("CHAT_ID", "")
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 
 # DATA_SOURCE: "weex"    = WEEX Futures candles (prices = exactly what you trade; works from GitHub Actions / US servers)
+#              (WEEX API v3: /capi/v3/market/klines, symbols like BTCUSDT)
 #              "binance" = Binance Futures candles (blocked on US servers, needs EU/Asia server or home network)
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "weex").lower()
 TIMEFRAMES = ["1h", "4h"]      # any of: 15m 30m 1h 4h  (1h / 4h recommended, less noise; WEEX has no 2h)
@@ -90,6 +91,9 @@ PKT = timezone(timedelta(hours=5))
 
 SESSION = requests.Session()
 USED_W = 0
+LAST_ERR = [""]          # last HTTP problem (shown in logs / Telegram)
+PROBLEM = [False]        # becomes True if something went wrong -> run turns red
+LOADED = [0]             # how many coins returned candles in this scan
 
 
 # ------------------------------------------------------------
@@ -443,6 +447,7 @@ def api_get(path, params=None):
         if r.status_code in (429, 418):
             time.sleep(int(r.headers.get("Retry-After", "30")))
             continue
+        LAST_ERR[0] = "Binance HTTP %d: %s" % (r.status_code, r.text[:150].replace("\n", " "))
         if r.status_code in (451, 403):
             raise RuntimeError("Binance API blocked from this network/server (HTTP %d)" % r.status_code)
         time.sleep(2)
@@ -469,8 +474,10 @@ def weex_get(path, params=None):
             try:
                 return r.json()
             except ValueError:
+                LAST_ERR[0] = "WEEX answered 200 but not JSON: %s" % r.text[:150].replace("\n", " ")
                 time.sleep(2)
                 continue
+        LAST_ERR[0] = "WEEX HTTP %d on %s: %s" % (r.status_code, path, r.text[:150].replace("\n", " "))
         if r.status_code == 429:
             time.sleep(5 * (attempt + 1))
             continue
@@ -490,22 +497,30 @@ def get_symbols():
     """-> {api_symbol: {"base":..., "name": "BTCUSDT", "dec": int or None}}"""
     out = {}
     if DATA_SOURCE == "weex":
-        data = weex_get("/capi/v2/market/contracts")
-        if isinstance(data, dict):
-            data = data.get("data") or []
-        if not data:
+        data = weex_get("/capi/v3/market/exchangeInfo")
+        if isinstance(data, dict) and "symbols" not in data and isinstance(data.get("data"), dict):
+            data = data["data"]
+        rows = data.get("symbols") if isinstance(data, dict) else None
+        if not rows:
+            if not LAST_ERR[0]:
+                LAST_ERR[0] = "WEEX exchangeInfo has no 'symbols': %s" % str(data)[:150]
             return {}
-        for x in data:
-            sym = str(x.get("symbol", ""))
-            if not (sym.startswith("cmt_") and sym.endswith("usdt")):
+        for x in rows:
+            sym = str(x.get("symbol", "")).upper()
+            if not sym.endswith("USDT") or str(x.get("quoteAsset", "USDT")).upper() != "USDT":
                 continue
-            if str(x.get("quote_currency", "USDT")).upper() != "USDT":
+            ctype = str(x.get("contractType", "PERPETUAL")).upper()
+            if ctype not in ("PERPETUAL", "TRADIFI_PERPETUAL"):
                 continue
-            name = sym[4:].upper()
-            if name in EXCLUDE:
+            if ONLY_CRYPTO and ctype != "PERPETUAL":
                 continue
-            base = str(x.get("underlying_index") or name[:-4]).upper()
-            out[sym] = {"base": base, "name": name, "dec": None}
+            if sym in EXCLUDE:
+                continue
+            try:
+                dec = int(x.get("pricePrecision"))
+            except (TypeError, ValueError):
+                dec = None
+            out[sym] = {"base": str(x.get("baseAsset") or sym[:-4]).upper(), "name": sym, "dec": dec}
         return out
     info = api_get("/fapi/v1/exchangeInfo")
     if not info:
@@ -531,14 +546,13 @@ def get_symbols():
 
 
 def to_api_symbol(name):
-    name = name.upper()
-    return "cmt_" + name.lower() if DATA_SOURCE == "weex" else name
+    return name.upper()
 
 
 def fetch_klines(sym, interval, limit):
     """-> ascending list of [open_ms, o, h, l, c, volume, quote_volume] (floats) or None"""
     if DATA_SOURCE == "weex":
-        data = weex_get("/capi/v2/market/candles", {"symbol": sym, "granularity": interval, "limit": min(limit, 1000)})
+        data = weex_get("/capi/v3/market/klines", {"symbol": sym, "interval": interval, "limit": min(limit, 1000)})
         if isinstance(data, dict):
             data = data.get("data")
         if not data or not isinstance(data, list):
@@ -549,9 +563,9 @@ def fetch_klines(sym, interval, limit):
                 ts = int(float(k[0]))
                 if ts < 100000000000:
                     ts *= 1000
-                qv = float(k[6]) if len(k) > 6 else 0.0
-                bv = float(k[5])
-                out.append([ts, float(k[1]), float(k[2]), float(k[3]), float(k[4]), qv if qv > 0 else bv, qv])
+                v = float(k[5])
+                qv = float(k[7]) if len(k) > 7 else v * float(k[4])
+                out.append([ts, float(k[1]), float(k[2]), float(k[3]), float(k[4]), v, qv])
             except (ValueError, IndexError, TypeError):
                 continue
         out.sort(key=lambda r: r[0])
@@ -566,9 +580,9 @@ def get_weex_bases():
     if DATA_SOURCE == "weex":
         return None
     try:
-        r = requests.get(WEEX_BASE + "/capi/v2/market/contracts", timeout=20)
-        data = r.json()
-        return {str(x.get("underlying_index", "")).upper() for x in data if str(x.get("quote_currency", "")).upper() == "USDT"}
+        data = weex_get("/capi/v3/market/exchangeInfo")
+        rows = data.get("symbols") if isinstance(data, dict) else None
+        return {str(x.get("baseAsset", "")).upper() for x in rows if str(x.get("quoteAsset", "")).upper() == "USDT"} if rows else None
     except Exception:
         return None
 
@@ -618,6 +632,7 @@ def load_data(sym, tf, now_ts):
     H = get_htf(sym, now_ts)
     if not H:
         return None
+    LOADED[0] += 1
     t = [int(k[0]) for k in kl]
     D = {
         "t": t,
@@ -653,6 +668,9 @@ def ntfy_send(text):
 def tg_send(text):
     ok_tg = tg_only(text) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
     ok_nt = ntfy_send(text)
+    if not (ok_tg or ok_nt):
+        PROBLEM[0] = True
+        print("!! message NOT delivered (Telegram token / chat id / network problem)")
     return ok_tg or ok_nt
 
 
@@ -729,7 +747,14 @@ def scan_symbol(sym, tf, now_ts):
 _LAST_BLOCK_MSG = [0.0]
 
 
+def notify_problem(text):
+    if time.time() - _LAST_BLOCK_MSG[0] > 6 * 3600:
+        _LAST_BLOCK_MSG[0] = time.time()
+        tg_send("⚠️ JK Bot problem: " + text)
+
+
 def notify_blocked(err):
+    PROBLEM[0] = True
     print(err)
     if time.time() - _LAST_BLOCK_MSG[0] > 6 * 3600:
         _LAST_BLOCK_MSG[0] = time.time()
@@ -744,13 +769,16 @@ def scan(tf, state, weex):
         notify_blocked(err)
         return
     if not syms:
-        print("symbol list failed")
+        print("symbol list failed: %s" % LAST_ERR[0])
+        PROBLEM[0] = True
+        notify_problem("symbol list failed (%s). Last error: %s" % (DATA_SOURCE, LAST_ERR[0] or "none"))
         return
     if ONLY_WEEX and weex:
         syms = {k: v for k, v in syms.items() if on_weex(v["base"], weex)}
     t0 = time.time()
     print("[%s] scanning %d coins on %s ..." % (datetime.now(PKT).strftime("%H:%M:%S"), len(syms), tf))
     found = []
+    LOADED[0] = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = [ex.submit(scan_symbol, s, tf, now_ts) for s in syms]
         for fu in futs:
@@ -764,6 +792,11 @@ def scan(tf, state, weex):
                 continue
             if res:
                 found.append(res)
+    if LOADED[0] == 0:
+        PROBLEM[0] = True
+        print("no candles loaded for any coin. Last error: %s" % LAST_ERR[0])
+        notify_problem("0 of %d coins returned candles (%s). Last error: %s" % (len(syms), DATA_SOURCE, LAST_ERR[0] or "none"))
+        return
     msgs = []
     for sym, bar_t, evs, last_close in found:
         info = syms[sym]
@@ -818,6 +851,9 @@ def start_health_server():
 
 
 def run_forever(once=False):
+    if once and not ((TELEGRAM_TOKEN and TELEGRAM_CHAT_ID) or NTFY_TOPIC):
+        print("ERROR: TELEGRAM_TOKEN / CHAT_ID are empty. Check the GitHub Secrets names (exact spelling).")
+        sys.exit(1)
     state = load_state()
     weex = get_weex_bases()
     weex_ts = time.time()
@@ -841,6 +877,9 @@ def run_forever(once=False):
                     scan(tf, state, weex)
                     last[tf] = boundary
             if once:
+                if PROBLEM[0]:
+                    print("Finished WITH PROBLEMS - see messages above.")
+                    sys.exit(1)
                 return
         except Exception as ex:
             print("loop error:", ex)
@@ -894,8 +933,12 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] == "--test-telegram":
         m = "✅ Test message from JK Signal Bot"
-        print("Telegram:", "OK" if tg_only(m) else "FAILED")
-        print("ntfy    :", "OK" if ntfy_send(m) else ("FAILED" if NTFY_TOPIC else "disabled"))
+        r1 = tg_only(m) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
+        r2 = ntfy_send(m)
+        print("Telegram:", "OK" if r1 else "FAILED (token / chat id missing or wrong)")
+        print("ntfy    :", "OK" if r2 else ("FAILED" if NTFY_TOPIC else "disabled"))
+        if not (r1 or r2):
+            sys.exit(1)
     elif a and a[0] == "--get-chat-id":
         get_chat_id()
     elif a and a[0] == "--check" and len(a) >= 3:
