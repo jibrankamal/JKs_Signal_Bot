@@ -27,6 +27,14 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      - name: Telegram test message (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        run: python jk_bot.py --test-telegram
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+
       - name: Scan all WEEX USDT-M futures
         run: python jk_bot.py --once
         env:
