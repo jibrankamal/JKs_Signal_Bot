@@ -43,6 +43,6 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           DATA_SOURCE: mexc
           FALLBACK_SOURCE: weex
-          # manual run = scan the last closed candle of every timeframe + send a "scan done" message
+          # manual run = scan the last closed candle of every timeframe (for testing)
           ONCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && '999999' || '3300' }}
-          SCAN_SUMMARY: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          SCAN_SUMMARY: '0'          # no "scan done" message, only LONG / SHORT signals
