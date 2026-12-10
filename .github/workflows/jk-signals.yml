@@ -12,7 +12,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       GIT_DEFAULT_HASH: sha256     # this repo uses the SHA-256 git format
     steps:
@@ -35,13 +35,14 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
-      - name: Scan all WEEX USDT-M futures
+      - name: Scan all MEXC crypto perpetual futures
         run: python jk_bot.py --once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          DATA_SOURCE: weex
+          DATA_SOURCE: mexc
+          FALLBACK_SOURCE: weex
           # manual run = scan the last closed candle of every timeframe + send a "scan done" message
-          ONCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && '999999' || '1800' }}
+          ONCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && '999999' || '3300' }}
           SCAN_SUMMARY: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
