@@ -50,7 +50,7 @@ DATA_SOURCE = os.environ.get("DATA_SOURCE", "mexc").lower()
 FALLBACK_SOURCE = os.environ.get("FALLBACK_SOURCE", "weex").lower()
 TIMEFRAMES = ["1h", "4h", "1d", "1w"]   # supported: 15m 30m 1h 4h 1d 1w
 ONLY_WEEX = False              # True = only coins that are also listed on WEEX Futures (you trade on WEEX)
-MIN_24H_VOLUME_USDT = 2_000_000  # skip illiquid coins (24h turnover in USDT). 0 = no filter
+MIN_24H_VOLUME_USDT = 1_000_000  # skip illiquid coins (24h turnover in USDT). 0 = no filter
 ONLY_CRYPTO = True             # True = crypto perpetuals only (no stock / forex / gold / metal / index contracts)
 EXCLUDE = []                   # extra symbols to skip, e.g. ["USDCUSDT"]
 STOCKLIKE_CHECK = True         # skip contracts whose candles go flat in off-market hours (stock-like)
@@ -111,6 +111,7 @@ WEEX_BASE = "https://api-contract.weex.com"
 MEXC_BASE = "https://contract.mexc.com"
 MEXC_REAL = os.environ.get("MEXC_REAL", "0") == "1"   # 1 = use MEXC realOpen/realHigh/... instead of the normal candle fields
 ONCE_WINDOW = int(os.environ.get("ONCE_WINDOW", "1800"))   # --once: only scan candles that closed within this many seconds
+FORCE_RESCAN = os.environ.get("FORCE_RESCAN", "0") == "1"      # manual test run: ignore "already sent / already scanned" memory
 SCAN_SUMMARY = os.environ.get("SCAN_SUMMARY", "0") == "1"  # send "scan finished" message even when 0 signals
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.json")
 # ============================================================
@@ -941,11 +942,14 @@ def tg_only(text):
 
 
 def load_state():
+    """Memory of what was already sent / scanned (so the same signal is never sent twice). Old entries are dropped."""
     try:
         with open(STATE_FILE, "r") as f:
-            return json.load(f)
+            st = json.load(f)
     except Exception:
         return {}
+    cutoff = (time.time() - 10 * 86400) * 1000
+    return {k: v for k, v in st.items() if isinstance(v, (int, float)) and v >= cutoff}
 
 
 def save_state(st):
@@ -1086,11 +1090,9 @@ def scan(tf, state, wmap):
             if not se:
                 continue
             key = "%s|%s|%s" % (sym, tf, side)
-            if state.get(key) == bar_t:
-                continue
-            state[key] = bar_t
-            msgs.append(build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close))
-    save_state(state)
+            if not FORCE_RESCAN and state.get(key) == bar_t:
+                continue                                   # already sent for this candle
+            msgs.append((key, bar_t, build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close)))
     stats = ("contracts %d | non-crypto skipped %d + stock-like %d | candles loaded %d | fresh %d | "
              "stale skipped %d | signals %d" % (len(syms), len(EXCLUDED), len(FLATX), LOADED[0], FRESH[0], STALE[0], len(msgs)))
     print("done in %ds | %s" % (time.time() - t0, stats))
@@ -1101,12 +1103,16 @@ def scan(tf, state, wmap):
             extra = "\nSkipped as non-crypto (examples): " + ", ".join(skipped[:18])
         tg_send("ℹ️ Scan done (%s, %s)\n%s%s" % (tf_label(tf), DATA_SOURCE, stats.replace(" | ", "\n"), extra))
     send = msgs if MAX_SIGNALS <= 0 else msgs[:MAX_SIGNALS]
-    for m in send:
-        tg_send(m)
+    for key, bar_t, m in send:
+        if tg_send(m):
+            state[key] = bar_t                             # remember only what was really delivered
         time.sleep(1.1)
     if MAX_SIGNALS > 0 and len(msgs) > MAX_SIGNALS:
         rest = msgs[MAX_SIGNALS:]
-        tg_send("➕ %d more signals (%s):\n%s" % (len(rest), tf_label(tf), "\n".join(m.split("\n")[0] for m in rest[:60])))
+        if tg_send("➕ %d more signals (%s):\n%s" % (len(rest), tf_label(tf), "\n".join(m.split("\n")[0] for _, _, m in rest[:60]))):
+            for key, bar_t, _ in rest:
+                state[key] = bar_t
+    save_state(state)
 
 
 class _Health(BaseHTTPRequestHandler):
@@ -1168,19 +1174,29 @@ def run_forever(once=False):
                 wmap = get_weex_map() or wmap
                 wmap_ts = now
             for tf in TIMEFRAMES:
-                due = False
+                due = []
                 for idx, boundary in enumerate(tf_boundaries(tf, now)):
                     if now < boundary + DELAY_AFTER_CLOSE:
                         continue
                     if once:
-                        if now - boundary <= ONCE_WINDOW:
-                            due = True
+                        mark = "scanned|%s|%d" % (tf, idx)
+                        if now - boundary <= ONCE_WINDOW and (FORCE_RESCAN or state.get(mark) != boundary * 1000):
+                            due.append((mark, boundary))
                     elif boundary > last.get((tf, idx), 0):
                         last[(tf, idx)] = boundary
-                        due = True
+                        due.append((None, boundary))
                 if due:
+                    before = PROBLEM[0]
+                    PROBLEM[0] = False
                     scan(tf, state, wmap)
+                    ok = not PROBLEM[0]
+                    PROBLEM[0] = PROBLEM[0] or before
+                    if once and ok:
+                        for mark, boundary in due:
+                            state[mark] = boundary * 1000      # this candle is done: later runs skip it
+                        save_state(state)
             if once:
+                save_state(state)
                 if PROBLEM[0]:
                     print("Finished WITH PROBLEMS - see messages above.")
                     sys.exit(1)
