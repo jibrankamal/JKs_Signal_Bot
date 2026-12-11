@@ -2,8 +2,8 @@ name: JK Signal Scan
 
 on:
   schedule:
-    - cron: "3 * * * *"        # every hour at minute 03 (UTC). 4H candles are picked up at 00/04/08/12/16/20 UTC
-  workflow_dispatch:            # manual "Run workflow" button (used for testing)
+    - cron: "3,18,33,48 * * * *"   # every 15 minutes (UTC). Each candle is scanned ONCE, right after it closes
+  workflow_dispatch:                # manual "Run workflow" button (used for testing)
 
 concurrency:
   group: jk-scan
@@ -27,6 +27,15 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      # Memory of what was already sent / scanned, so the same signal is never sent twice
+      - name: Restore memory
+        uses: actions/cache/restore@v4
+        with:
+          path: jk_state.json
+          key: jk-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jk-state-
+
       - name: Telegram test message (manual runs only)
         if: github.event_name == 'workflow_dispatch'
         run: python jk_bot.py --test-telegram
@@ -43,6 +52,15 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           DATA_SOURCE: mexc
           FALLBACK_SOURCE: weex
-          # manual run = scan the last closed candle of every timeframe (for testing)
+          # a candle that closed up to 55 minutes ago is still picked up (covers GitHub delays); the memory stops repeats
           ONCE_WINDOW: ${{ github.event_name == 'workflow_dispatch' && '999999' || '3300' }}
+          # manual run = test: scan the last closed candle of every timeframe and ignore the memory
+          FORCE_RESCAN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           SCAN_SUMMARY: '0'          # no "scan done" message, only LONG / SHORT signals
+
+      - name: Save memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: jk_state.json
+          key: jk-state-${{ github.run_id }}-${{ github.run_attempt }}
