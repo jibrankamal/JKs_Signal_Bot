@@ -6,13 +6,14 @@ on:
   workflow_dispatch:                # manual "Run workflow" button (test) AND the outside timer (auto)
     inputs:
       mode:
-        description: "test = send test message + last candle of every timeframe | auto = normal scan (used by the outside timer)"
+        description: "test = test message + last candle of every timeframe | auto = normal scan (outside timer) | study = research replay (no alerts)"
         required: false
         default: "test"
         type: choice
         options:
           - test
           - auto
+          - study
 
 concurrency:
   group: jk-scan
@@ -46,7 +47,7 @@ jobs:
             jk-state-
 
       - name: Telegram test message (manual runs only)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'auto'
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'test'
         run: python jk_bot.py --test-telegram
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -54,6 +55,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
       - name: Scan all MEXC crypto perpetual futures
+        if: github.event.inputs.mode != 'study'
         run: python jk_bot.py --once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -62,10 +64,22 @@ jobs:
           DATA_SOURCE: mexc
           FALLBACK_SOURCE: weex
           # a candle that closed up to 55 minutes ago is still picked up (covers GitHub delays); the memory stops repeats
-          ONCE_WINDOW: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'auto') && '999999' || '3300' }}
+          ONCE_WINDOW: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'test') && '999999' || '3300' }}
           # test run (manual button) = scan the last closed candle of every timeframe and ignore the memory
-          FORCE_RESCAN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'auto') && '1' || '0' }}
+          FORCE_RESCAN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'test') && '1' || '0' }}
           SCAN_SUMMARY: '0'          # no "scan done" message, only LONG / SHORT signals
+
+      - name: Study (research replay, sends a summary to Telegram, no trading alerts)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'study'
+        run: python jk_bot.py --study
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DATA_SOURCE: mexc
+          STUDY_DAYS: '14'
+          STUDY_COINS: '12'
+          STUDY_TFS: '1h,4h'
 
       - name: Save memory
         if: always()
