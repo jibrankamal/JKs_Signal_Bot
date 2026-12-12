@@ -16,6 +16,7 @@ Usage:
     python jk_bot.py --test-telegram    -> send a test message
     python jk_bot.py --check BTCUSDT 1h -> print the last signals of one coin (compare with TradingView)
     python jk_bot.py --list-symbols     -> show which contracts are scanned / skipped as non-crypto
+    python jk_bot.py --study            -> research: replay the last days at 5-minute steps (live candle behaviour)
     python jk_bot.py --get-chat-id      -> print YOUR Telegram chat id (press START on your bot first)
 """
 import json
@@ -1286,6 +1287,227 @@ def list_symbols():
     print(", ".join(v["name"] for v in syms.values()))
 
 
+# ------------------------------------------------------------
+# STUDY (research only - it does NOT change the live signal logic)
+# Re-plays the last N days. At every 5-minute step the PARTIAL candle (what TradingView shows live) is fed into the very
+# same engines, and we measure: how long a signal stays alive, whether it is still alive when the candle closes,
+# and how far price has already travelled from the entry (EN) at the moment an alert could have been sent.
+# ------------------------------------------------------------
+STUDY_DAYS = int(os.environ.get("STUDY_DAYS", "14"))
+STUDY_COINS = int(os.environ.get("STUDY_COINS", "12"))
+STUDY_TFS = [x for x in os.environ.get("STUDY_TFS", "1h,4h").split(",") if x]
+STUDY_WINDOW = 420                     # bars fed to the engines at every step
+STUDY_SIM = 300                        # bars replayed for the trade state at every step
+STUDY_RULES = {"1h": [1, 2, 3, 4, 6], "4h": [1, 3, 6, 12, 24]}   # signal must survive this many consecutive 5-minute scans
+
+
+def mexc_rows(d):
+    nn = len(d["time"])
+    use_real = MEXC_REAL and d.get("realOpen") and len(d["realOpen"]) == nn
+    ko, kh, kl_, kc = ("realOpen", "realHigh", "realLow", "realClose") if use_real else ("open", "high", "low", "close")
+    out = []
+    for i in range(nn):
+        c_ = float(d[kc][i])
+        v_ = float(d["vol"][i])
+        q_ = float(d["amount"][i]) if d.get("amount") else v_ * c_
+        out.append([int(d["time"][i]) * 1000, float(d[ko][i]), float(d[kh][i]), float(d[kl_][i]), c_, v_, q_])
+    return out
+
+
+def fetch_m5(sym, start_s, end_s):
+    rows = {}
+    a = int(start_s)
+    while a < end_s:
+        b = int(min(end_s, a + 1900 * 300))
+        js = mexc_get("/api/v1/contract/kline/" + sym, {"interval": "Min5", "start": a, "end": b})
+        d = js.get("data") if isinstance(js, dict) else None
+        if isinstance(d, dict) and d.get("time"):
+            try:
+                for r in mexc_rows(d):
+                    rows[r[0]] = r
+            except (ValueError, IndexError, TypeError, KeyError):
+                pass
+        a = b
+    return [rows[k] for k in sorted(rows)]
+
+
+def _metrics(e, price):
+    """moved_R: how far price already is from EN (in R, + = in the signal direction). rr_left: reward/risk to TP3 from price with the same SL."""
+    en, sl, tp3 = e[4], e[5], e[8]
+    risk = abs(sl - en)
+    if e[3] == "LONG":
+        moved, rem_risk, rem_reward = price - en, price - sl, tp3 - price
+    else:
+        moved, rem_risk, rem_reward = en - price, sl - price, price - tp3
+    return moved / risk, (rem_reward / rem_risk if rem_risk > 0 else NAN)
+
+
+def study_compute(args):
+    """Heavy part (runs in a worker process). Returns tuples (tf, engine, side, rule, alive_at_close, moved_R, rr_left, minute)."""
+    sym, tf, hist, m5, htf_rows, period_start, now_ts = args
+    tfmin = TF_MIN[tf]
+    tf_s = tfmin * 60
+    tf_ms = tf_s * 1000
+    nsnap = tf_s // 300
+    cur = int(now_ts // tf_s) * tf_s
+    ncand = int((cur - period_start) // tf_s)
+    H = build_htf(htf_rows)
+    groups = {}
+    for r in m5:
+        k = int((r[0] // 1000 - period_start) // tf_s)
+        if 0 <= k < ncand:
+            groups.setdefault(k, []).append(r)
+    base = {"t": [x[0] for x in hist], "o": [x[1] for x in hist], "h": [x[2] for x in hist],
+            "l": [x[3] for x in hist], "c": [x[4] for x in hist], "v": [x[5] for x in hist]}
+    out = []
+    for k in range(ncand):
+        g = groups.get(k)
+        if not g or len(g) != nsnap:
+            continue                                         # incomplete candle (no trading): skip it
+        t_open = (period_start + k * tf_s) * 1000
+        o0 = g[0][1]
+        hh, ll, vv = -1e300, 1e300, 0.0
+        snaps = []
+        for j, r in enumerate(g):
+            hh, ll, vv = max(hh, r[2]), min(ll, r[3]), vv + r[5]
+            D = {key: base[key][-(STUDY_WINDOW - 1):] for key in base}
+            D["t"].append(t_open); D["o"].append(o0); D["h"].append(hh); D["l"].append(ll); D["c"].append(r[4]); D["v"].append(vv)
+            hE, hV, hA, hB, hBr = align_htf(D["t"], tf_ms, H)
+            lE, lV, lA, lB, lBr = align_htf([t_open], (j + 1) * 300000, H)      # HTF as known at THIS moment of the candle
+            hE[-1], hV[-1], hA[-1], hB[-1], hBr[-1] = lE[0], lV[0], lA[0], lB[0], lBr[0]
+            D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = hE, hV, hA, hB, hBr
+            ev = simulate(D, tfmin, tf, STUDY_SIM)
+            last_i = len(D["c"]) - 1
+            sig = {}
+            for e in ev:
+                if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C):
+                    key = (e[1], e[3])
+                    if key not in sig:
+                        sig[key] = (e, bool(e[9] or not e[10]), r[4])
+            snaps.append(sig)
+        keys = set()
+        for sg in snaps:
+            keys |= set(sg)
+        for key in keys:
+            exists = [key in sg for sg in snaps]
+            valid = [(key in sg and not sg[key][1]) for sg in snaps]
+            alive = exists[-1]
+            if valid[-1]:
+                e, _, price = snaps[-1][key]
+                mr, rr = _metrics(e, price)
+                out.append((tf, key[0], key[1], 0, alive, mr, rr, nsnap * 5))
+            for m in STUDY_RULES.get(tf, []):
+                streak = 0
+                for j in range(nsnap):
+                    streak = streak + 1 if valid[j] else 0
+                    if streak == m:
+                        e, _, price = snaps[j][key]
+                        mr, rr = _metrics(e, price)
+                        out.append((tf, key[0], key[1], m, alive, mr, rr, (j + 1) * 5))
+                        break
+            if alive:
+                out.append((tf, key[0], key[1], -1, True, NAN, NAN, (exists.index(True) + 1) * 5))
+        base["t"].append(t_open); base["o"].append(o0); base["h"].append(hh); base["l"].append(ll)
+        base["c"].append(g[-1][4]); base["v"].append(vv)
+    return out
+
+
+def _med(x):
+    x = [v for v in x if v == v]
+    if not x:
+        return NAN
+    x = sorted(x)
+    return x[len(x) // 2] if len(x) % 2 else (x[len(x) // 2 - 1] + x[len(x) // 2]) / 2.0
+
+
+def study_report(recs, ncoins):
+    lines = []
+    for tf in STUDY_TFS:
+        lines.append("📊 STUDY %s | %d coins | %d days | MEXC | scan = every 5 min" % (tf_label(tf), ncoins, STUDY_DAYS))
+        tf_min = TF_MIN[tf]
+        for e in range(3):
+            lines.append("%s" % ENG_NAMES[e])
+            tm = [r for r in recs if r[0] == tf and r[1] == e and r[3] == -1]
+            if tm:
+                lines.append("  signals alive at close: %d | first seen (median) at minute %g of %d" % (len(tm), _med([r[7] for r in tm]), tf_min))
+            for rule in [0] + STUDY_RULES.get(tf, []):
+                rr_ = [r for r in recs if r[0] == tf and r[1] == e and r[3] == rule]
+                if not rr_:
+                    continue
+                alive = 100.0 * sum(1 for r in rr_ if r[4]) / len(rr_)
+                label = "at candle close" if rule == 0 else "after %d scan%s (%dm)" % (rule, "" if rule == 1 else "s", rule * 5)
+                lines.append("  %-22s alerts %3d (%.1f/day) | still alive %3.0f%% | price already moved %.2fR | RR left %.2f" % (
+                    label, len(rr_), len(rr_) / float(STUDY_DAYS), alive, _med([r[5] for r in rr_]), _med([r[6] for r in rr_])))
+        lines.append("")
+    lines.append("moved R = distance price had already travelled from EN (1R = SL distance). RR left = reward/risk to TP3 from that price. Script gives 3.0 at EN.")
+    return lines
+
+
+def run_study():
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the study needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    now_ms = int(now_ts * 1000)
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    top = sorted(syms, key=lambda x: -vol.get(x, 0))[:STUDY_COINS]
+    print("study coins:", ", ".join(syms[x]["name"] for x in top))
+    tasks = []
+    starts = {}
+    for tf in STUDY_TFS:
+        tf_s = TF_MIN[tf] * 60
+        cur = int(now_ts // tf_s) * tf_s
+        starts[tf] = cur - int(STUDY_DAYS * 86400 // tf_s) * tf_s
+    m5_from = min(starts.values())
+    for sym in top:
+        htf = [k for k in (fetch_klines(sym, "4h", 1000) or []) if k[0] + 4 * 3600 * 1000 <= now_ms]
+        m5 = fetch_m5(sym, m5_from, int(now_ts))
+        print("  %s: %d x 5m candles, %d x 4h candles" % (syms[sym]["name"], len(m5), len(htf)))
+        if len(m5) < 500 or len(htf) < 40:
+            continue
+        for tf in STUDY_TFS:
+            tf_ms = TF_MIN[tf] * 60000
+            hist = [k for k in (fetch_klines(sym, tf, 1000) or []) if k[0] + tf_ms <= now_ms and k[0] < starts[tf] * 1000]
+            if len(hist) < 300:
+                continue
+            tasks.append((sym, tf, hist, m5, htf, starts[tf], now_ts))
+    print("%d (coin, timeframe) jobs; replaying every 5 minutes of %d days ..." % (len(tasks), STUDY_DAYS))
+    recs = []
+    t0 = time.time()
+    try:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+            for res in ex.map(study_compute, tasks):
+                recs += res
+    except Exception as err:
+        print("parallel run failed (%s) - running one by one" % err)
+        recs = []
+        for tsk in tasks:
+            recs += study_compute(tsk)
+    print("replay finished in %d s, %d records" % (time.time() - t0, len(recs)))
+    lines = study_report(recs, len(top))
+    text = "\n".join(lines)
+    print("\n" + text)
+    chunk = ""
+    for ln in lines:
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -1304,6 +1526,8 @@ if __name__ == "__main__":
         get_chat_id()
     elif a and a[0] == "--list-symbols":
         list_symbols()
+    elif a and a[0] == "--study":
+        run_study()
     elif a and a[0] == "--check" and len(a) >= 3:
         check(a[1].upper(), a[2].lower())
     elif a and a[0] == "--once":
