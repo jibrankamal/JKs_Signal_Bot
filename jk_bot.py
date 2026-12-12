@@ -73,6 +73,8 @@ ALERT_ELITE = True
 ALERT_MOMENTUM = True
 ALERT_SLOT_C = True            # also alert when only the Fast WVAD slot opens the trade
 SHOW_LEVELS = True             # Entry / SL / TPs inside the message
+SHOW_ENGINE = False            # True = add a line with the engine name(s) that fired (e.g. "Engine: Elite, Sniper (Fast)")
+BLOCK_OPPOSITE_SAME_TF = True  # same coin + same timeframe + same candle with LONG and SHORT = ignore both (1H long + 4H short is fine)
 MAX_SIGNALS = 0               # 0 = send every signal. >0 = send only the best N per scan, rest as a short list
 SKIP_STALE = True              # skip signals where TP1 / TP2 was already hit on the signal candle (or SL already hit)
 
@@ -130,6 +132,7 @@ PROBLEM = [False]        # becomes True if something went wrong -> run turns red
 LOADED = [0]             # how many coins returned candles in this scan
 FRESH = [0]              # how many of them have a freshly closed candle
 STALE = [0]              # signals skipped because TP1/TP2 was already hit
+CONFLICT = [0]           # coins skipped because LONG and SHORT fired together on the same timeframe
 EXCLUDED = []            # (symbol, reason) skipped as non-crypto
 FLATX = []               # symbols skipped as stock-like (flat off-hours candles)
 VOL_PREFILTER = [False]  # True when the ticker volume pre-filter was applied
@@ -961,7 +964,7 @@ def save_state(st):
 
 
 def fmt(x, dec):
-    return ("%." + str(dec) + "f") % x
+    return ("{:,.%df}" % dec).format(x)
 
 
 def tf_label(tf):
@@ -969,32 +972,55 @@ def tf_label(tf):
 
 
 def build_message(name, tf, side, evs, dec, wm, wmap_known, last_close):
-    """wm = ((weex_symbol, weex_precision), price_multiplier) or None"""
+    """wm = ((weex_symbol, weex_precision), price_multiplier) or None
+
+    LONG | BTCUSDT.P | 1H
+    EN: 45,705.0
+    SL: 44,400.4 (2.9%)
+    TP1: 47,009.6
+    TP2: 48,351.3
+    TP3: 49,731.4
+    Current Price: 46,683.9
+    """
     icon = "🟢" if side == "LONG" else "🔴"
-    lines = ["%s %s | %s.P | %s" % (icon, side, name, tf_label(tf))]
+    shown = name
     mult = 1
     wdec = None
+    tag = ""
     if wmap_known:
         if wm:
             (wsym, wdec), mult = wm
-            lines.append("WEEX✅ %s%s" % (wsym, (" (prices x%g)" % mult) if mult != 1 else ""))
+            if wsym and wsym != name:
+                shown = wsym                       # trade it under the WEEX name (prices already converted to the WEEX unit)
         else:
-            lines.append("WEEX❌ not listed")
+            tag = " | WEEX❌"
+    lines = ["%s %s | %s.P | %s%s" % (icon, side, shown, tf_label(tf), tag)]
 
     def f(x):
         v = x * mult
         d = wdec if wdec is not None else (dec if (dec is not None and mult == 1) else dec_from_price(v))
         return fmt(v, d)
 
-    for ev in evs:
-        tag = runner_tag(ev)
-        if SHOW_LEVELS:
-            risk = abs(ev[5] - ev[4]) / ev[4] * 100.0
-            lines.append("%s | E %s | SL %s (%.1f%%) | TP %s/%s/%s" % (tag, f(ev[4]), f(ev[5]), risk, f(ev[6]), f(ev[7]), f(ev[8])))
-        else:
-            lines.append(tag)
     if SHOW_LEVELS:
-        lines.append("Now %s" % f(last_close))
+        groups = []                                # engines that share exactly the same levels are shown once
+        for ev in evs:
+            key = tuple(round(x, 10) for x in ev[4:9])
+            for g in groups:
+                if g[0] == key:
+                    g[1].append(ev)
+                    break
+            else:
+                groups.append((key, [ev]))
+        for key, gev in groups:
+            ev = gev[0]
+            if len(groups) > 1:
+                lines.append("— " + ", ".join(runner_tag(e) for e in gev))
+            risk = abs(ev[5] - ev[4]) / ev[4] * 100.0
+            lines += ["EN: " + f(ev[4]), "SL: %s (%.1f%%)" % (f(ev[5]), risk),
+                      "TP1: " + f(ev[6]), "TP2: " + f(ev[7]), "TP3: " + f(ev[8])]
+        lines.append("Current Price: " + f(last_close))
+    if SHOW_ENGINE or not SHOW_LEVELS:
+        lines.append("Engine: " + ", ".join(runner_tag(e) for e in evs))
     return "\n".join(lines)
 
 
@@ -1007,6 +1033,11 @@ def scan_symbol(sym, tf, now_ts):
         return None
     ev = simulate(D, TF_MIN[tf], tf)
     last_i = len(D["c"]) - 1
+    if BLOCK_OPPOSITE_SAME_TF:
+        sides = set(e[3] for e in ev if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C))
+        if len(sides) > 1:                          # LONG and SHORT on the same candle = same entry price: no trade
+            CONFLICT[0] += 1
+            return None
     ev = dedupe_last_bar(ev, last_i)
     if not ev:
         return None
@@ -1061,7 +1092,7 @@ def scan(tf, state, wmap):
     t0 = time.time()
     print("[%s] scanning %d coins on %s (%s) ..." % (datetime.now(PKT).strftime("%H:%M:%S"), len(syms), tf, DATA_SOURCE))
     found = []
-    LOADED[0] = FRESH[0] = STALE[0] = 0
+    LOADED[0] = FRESH[0] = STALE[0] = CONFLICT[0] = 0
     FLATX[:] = []
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = [ex.submit(scan_symbol, s_, tf, now_ts) for s_ in syms]
@@ -1094,7 +1125,7 @@ def scan(tf, state, wmap):
                 continue                                   # already sent for this candle
             msgs.append((key, bar_t, build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close)))
     stats = ("contracts %d | non-crypto skipped %d + stock-like %d | candles loaded %d | fresh %d | "
-             "stale skipped %d | signals %d" % (len(syms), len(EXCLUDED), len(FLATX), LOADED[0], FRESH[0], STALE[0], len(msgs)))
+             "stale skipped %d | opposite-signal skipped %d | signals %d" % (len(syms), len(EXCLUDED), len(FLATX), LOADED[0], FRESH[0], STALE[0], CONFLICT[0], len(msgs)))
     print("done in %ds | %s" % (time.time() - t0, stats))
     if SCAN_SUMMARY:
         extra = ""
