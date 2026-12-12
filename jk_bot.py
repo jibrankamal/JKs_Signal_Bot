@@ -17,6 +17,7 @@ Usage:
     python jk_bot.py --check BTCUSDT 1h -> print the last signals of one coin (compare with TradingView)
     python jk_bot.py --list-symbols     -> show which contracts are scanned / skipped as non-crypto
     python jk_bot.py --study            -> research: replay the last days at 5-minute steps (live candle behaviour)
+    python jk_bot.py --backtest         -> research: replay the history with the current bot rules and follow every signal to its end
     python jk_bot.py --get-chat-id      -> print YOUR Telegram chat id (press START on your bot first)
 """
 import json
@@ -1508,6 +1509,414 @@ def run_study():
         tg_send(chunk)
 
 
+# ------------------------------------------------------------
+# BACKTEST (research only). Replays the history with the LIVE engines and the LIVE alert filters, exactly as the bot works today
+# (alert after the candle closes, stale skip, opposite-signal block), and follows every signal to its end.
+# Two entry models are reported side by side:
+#   ALERT = you enter at the close of the signal candle (what the Telegram message really gives you)
+#   EN    = you enter at the script's EN (the previous close = what the TradingView box shows)
+# Trade management = the script's own: SL -> entry after TP1, SL -> TP1 after TP2, exit at TP3.
+# ------------------------------------------------------------
+BT_TFS = [x for x in os.environ.get("BT_TFS", "15m,1h,4h,1d,1w").split(",") if x]
+BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
+BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
+BT_CAPS = {"15m": 90, "1h": 365, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
+BT_MIN_BARS = 100                                                # same minimum as the live bot
+BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
+
+
+def build_htf_full(klines):
+    t = [int(k[0]) for k in klines]
+    o = [float(k[1]) for k in klines]
+    c = [float(k[4]) for k in klines]
+    v = [float(k[5]) for k in klines]
+    return {"t": t, "o": o, "c": c, "v": v, "ema": ema(c, 200), "avg": sma(v, VOL_LEN)}
+
+
+def fetch_hist(sym, tf, days, now_ts):
+    tf_s = TF_MIN[tf] * 60
+    mi = MEXC_INT[tf]
+    end = int(now_ts)
+    a = end - int(days * 86400)
+    rows = {}
+    while a < end:
+        b = min(end, a + 1900 * tf_s)
+        js = mexc_get("/api/v1/contract/kline/" + sym, {"interval": mi, "start": a, "end": b})
+        d = js.get("data") if isinstance(js, dict) else None
+        if isinstance(d, dict) and d.get("time"):
+            try:
+                for r in mexc_rows(d):
+                    rows[r[0]] = r
+            except (ValueError, IndexError, TypeError, KeyError):
+                pass
+        a = b
+    now_ms = int(now_ts * 1000)
+    return [rows[k] for k in sorted(rows) if k + tf_s * 1000 <= now_ms]
+
+
+def simulate_bt(D, tfmin, tf=None):
+    """Same trade logic as simulate() (it must give identical events); additionally remembers which trade an opposite signal cancelled."""
+    n = len(D["c"])
+    engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin)
+    atr = atr_rma(D["h"], D["l"], D["c"], ATR_LEN)
+    mult, mn, mx = atr_params(tfmin)
+    c, h, l = D["c"], D["h"], D["l"]
+    runners = runners_for(tf)
+    trades = {(e, r, s): Trd() for e in range(3) for r, _ in runners for s in (0, 1)}
+    cur = {}
+    events = []
+    for i in range(WARM_BARS, n):
+        ep0, atr0 = c[i - 1], atr[i - 1]
+        for e in range(3):
+            if not ENGINE_ON[e]:
+                continue
+            for r, fixed in runners:
+                if fixed is None and atr0 != atr0:
+                    continue
+                A, B = trades[(e, r, 0)], trades[(e, r, 1)]
+                if r == 4:
+                    pA, pB = trades[(e, 0, 0)], trades[(e, 0, 1)]
+                    lT = engL[e][i] and not (pA.act and pA.bi == i)
+                    sT = engS[e][i] and not (pB.act and pB.bi == i)
+                    iBull, iBear = fBull[e][i], fBear[e][i]
+                else:
+                    lT, sT = engL[e][i], engS[e][i]
+                    iBull, iBear = invBull[e][i], invBear[e][i]
+                if USE_SLOT_D:
+                    if lT and sT:
+                        lT = sT = False
+                    if sT and A.act:
+                        A.act = False
+                        if (e, r, 0) in cur:
+                            cur[(e, r, 0)][12] = i
+                    if lT and B.act:
+                        B.act = False
+                        if (e, r, 1) in cur:
+                            cur[(e, r, 1)][12] = i
+                elif USE_INV[e]:
+                    if sT and A.act and iBear:
+                        A.act = False
+                        if (e, r, 0) in cur:
+                            cur[(e, r, 0)][12] = i
+                    if lT and B.act and iBull:
+                        B.act = False
+                        if (e, r, 1) in cur:
+                            cur[(e, r, 1)][12] = i
+                opL = opS = False
+                if not A.act and lT and (not B.act or not USE_GATE[e] or iBull):
+                    open_trade(A, False, ep0, atr0, i, mult, mn, mx, fixed)
+                    opL = True
+                if not B.act and sT and (not A.act or not USE_GATE[e] or iBear):
+                    open_trade(B, True, ep0, atr0, i, mult, mn, mx, fixed)
+                    opS = True
+                track(A, False, h[i], l[i])
+                track(B, True, h[i], l[i])
+                if opL:
+                    ev = [i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3, A.hit1 or A.hit2, A.act, fixed, None]
+                    cur[(e, r, 0)] = ev
+                    events.append(ev)
+                if opS:
+                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed, None]
+                    cur[(e, r, 1)] = ev
+                    events.append(ev)
+    return events
+
+
+def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy):
+    """Follow one trade from the bar after the signal.  policy 'strict' = if a bar touches both the stop and a target the stop comes
+    first; 'script' = the script's own order (targets first).  Returns (class, stage_reached, exit_bar, R_single, R_thirds).
+    class: SL | BE (TP1 then stopped at entry) | TP2s (TP2 then stopped at TP1) | TP3 | FLIP (cancelled by an opposite signal) | OPEN"""
+    h, l, c = D["h"], D["l"], D["c"]
+    n = len(c)
+    long_ = side == "LONG"
+    horizon = min(kill - 1, n - 1) if kill is not None else n - 1
+    risk = abs(entry - sl0)
+    if risk < 1e-12 * max(1.0, abs(entry)):
+        return None
+    sgn = 1.0 if long_ else -1.0
+
+    def R(p):
+        return sgn * (p - entry) / risk
+
+    def thirds(stage, exit_p, kind):
+        if kind == "TP3":
+            return (R(t1) + R(t2) + R(t3)) / 3.0
+        if stage == 0:
+            return R(exit_p)
+        if stage == 1:
+            return (R(t1) + 2.0 * R(exit_p)) / 3.0
+        return (R(t1) + R(t2) + R(exit_p)) / 3.0
+
+    stage, stop = 0, sl0
+    for j in range(i + 1, horizon + 1):
+        hi, lo = h[j], l[j]
+        r1 = hi >= t1 if long_ else lo <= t1
+        r2 = hi >= t2 if long_ else lo <= t2
+        r3 = hi >= t3 if long_ else lo <= t3
+        if policy == "script":
+            if r1 and stage < 1:
+                stage, stop = 1, ep0
+            if r2 and stage < 2:
+                stage, stop = 2, t1
+            sh = lo <= stop if long_ else hi >= stop
+            if r3 or sh:
+                kind = "TP3" if r3 else ("SL", "BE", "TP2s")[stage]
+                px = t3 if r3 else stop
+                return kind, (3 if r3 else stage), j, R(px), thirds(stage, px, kind)
+        else:
+            if (lo <= stop) if long_ else (hi >= stop):
+                kind = ("SL", "BE", "TP2s")[stage]
+                return kind, stage, j, R(stop), thirds(stage, stop, kind)
+            moved = False
+            if r1 and stage < 1:
+                stage, stop, moved = 1, ep0, True
+            if r2 and stage < 2:
+                stage, stop, moved = 2, t1, True
+            if r3:
+                return "TP3", 3, j, R(t3), thirds(2, t3, "TP3")
+            if moved and ((lo <= stop) if long_ else (hi >= stop)):
+                kind = ("SL", "BE", "TP2s")[stage]
+                return kind, stage, j, R(stop), thirds(stage, stop, kind)
+    if kill is not None:
+        px = c[horizon]
+        return "FLIP", stage, horizon, R(px), thirds(stage, px, "FLIP")
+    return "OPEN", stage, n - 1, 0.0, 0.0
+
+
+def bt_compute(args):
+    """Heavy part (worker process): returns (trades, counters). One trade tuple per alert signal of every engine."""
+    sym, name, tf, rows, htf_rows = args
+    tfmin = TF_MIN[tf]
+    tf_ms = tfmin * 60000
+    D = {"t": [int(r[0]) for r in rows], "o": [r[1] for r in rows], "h": [r[2] for r in rows],
+         "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
+    H = build_htf_full(htf_rows)
+    D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
+    events = simulate_bt(D, tfmin, tf)
+    by_bar = {}
+    for ev in events:
+        by_bar.setdefault(ev[0], []).append(ev)
+    cnt = {"raw": 0, "stale": 0, "conflict": 0, "sent": 0, "open": 0}
+    out = []
+    c, t = D["c"], D["t"]
+    for i in sorted(by_bar):
+        alertable = [e for e in by_bar[i] if ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C)]
+        if not alertable:
+            continue
+        cnt["raw"] += len(alertable)
+        if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
+            cnt["conflict"] += 1
+            continue
+        kept, seen = [], set()
+        for e in alertable:
+            if SKIP_STALE and (e[9] or not e[10]):
+                cnt["stale"] += 1
+                continue
+            key = (e[1], e[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(e)
+        first_of_side = {}
+        for e in kept:
+            first_of_side.setdefault(e[3], e)
+        for e in kept:
+            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+            alert_px = c[i]
+            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px]
+            risk0 = abs(ep0 - sl0)
+            row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
+            ok = True
+            for entry in (alert_px, ep0):                                                       # ALERT model first, then EN model
+                st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
+                sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
+                if st is None or sc is None:
+                    ok = False
+                    break
+                risk = abs(entry - sl0)
+                cost = 2.0 * BT_FEE_PCT / 100.0 * entry / risk
+                row += [st[0], st[1], t[st[2]], st[3], st[4], cost, sc[3]]
+            if not ok:
+                continue
+            if row[14] == "OPEN":
+                cnt["open"] += 1
+            cnt["sent"] += 1
+            out.append(tuple(row))
+    return out, cnt
+
+
+# trade tuple layout: 0 tf,1 coin,2 engine,3 side,4 ts,5 primary,6 EN,7 SL,8 TP1,9 TP2,10 TP3,11 alert_px,12 moved_R,
+#   ALERT model: 13 cls,14 stage,15 exit_ts,16 R,17 R_thirds,18 cost,19 R_script   |   EN model: 20..26 (same order)
+_BT_OFF = {"ALERT": 13, "EN": 20}
+
+
+def bt_stats(trs, model):
+    o = _BT_OFF[model]
+    done = [r for r in trs if r[o] != "OPEN"]
+    n = len(done)
+    if n == 0:
+        return None
+    cls = {}
+    for r in done:
+        cls[r[o]] = cls.get(r[o], 0) + 1
+    seq = sorted(done, key=lambda r: r[o + 2])
+    net = [r[o + 3] - r[o + 5] for r in seq]
+    nett = [r[o + 4] - r[o + 5] for r in seq]
+    eq = peak = dd = 0.0
+    streak = best_streak = 0
+    for x in net:
+        eq += x
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+        streak = streak + 1 if x < 0 else 0
+        best_streak = max(best_streak, streak)
+    gp = sum(x for x in net if x > 0)
+    gl = -sum(x for x in net if x < 0)
+    return {
+        "n": n, "cls": cls,
+        "r1": 100.0 * sum(1 for r in done if r[o + 1] >= 1) / n, "r2": 100.0 * sum(1 for r in done if r[o + 1] >= 2) / n,
+        "r3": 100.0 * sum(1 for r in done if r[o + 1] >= 3) / n,
+        "win": 100.0 * sum(1 for x in net if x > 0) / n, "avg": sum(net) / n, "avg_t": sum(nett) / n,
+        "avg_gross": sum(r[o + 3] for r in done) / n, "avg_script": sum(r[o + 6] - r[o + 5] for r in done) / n,
+        "pf": (gp / gl) if gl > 0 else float("inf"), "dd": dd, "streak": best_streak, "total": sum(net),
+    }
+
+
+def _bt_row(label, st):
+    if not st:
+        return "  %-9s no trades" % label
+    pc = lambda k: 100.0 * st["cls"].get(k, 0) / st["n"]
+    return ("  %-9s n=%d | SL %.0f%% BE %.0f%% TP2s %.0f%% TP3 %.0f%% FLIP %.0f%% | reached TP1 %.0f%% TP2 %.0f%% TP3 %.0f%% | win %.0f%% | avg %+.2fR "
+            "(thirds %+.2fR, script-order %+.2fR) | PF %.2f | maxDD %.1fR | worst losing run %d" % (
+                label, st["n"], pc("SL"), pc("BE"), pc("TP2s"), pc("TP3"), pc("FLIP"), st["r1"], st["r2"], st["r3"], st["win"],
+                st["avg"], st["avg_t"], st["avg_script"], min(st["pf"], 99.0), st["dd"], st["streak"]))
+
+
+def bt_report(trades, counters, ncoins):
+    lines = ["BACKTEST of the CURRENT bot (alerts at candle close, stale skipped, opposite signals blocked) | MEXC | %d coins | fee %.2f%% per side" % (ncoins, BT_FEE_PCT),
+             "R = SL distance. avg/PF/DD are NET of fees. 'thirds' = 1/3 closed at each TP. 'script-order' = a bar touching stop and target counts the target first (optimistic).",
+             "SL=stopped before TP1 | BE=TP1 then stopped at entry | TP2s=TP2 then stopped at TP1 | TP3 | FLIP=cancelled by an opposite signal.", ""]
+    for tf in BT_TFS:
+        trs = [r for r in trades if r[0] == tf]
+        cn = counters.get(tf, {})
+        span = ""
+        if trs:
+            span = " | %s to %s" % (datetime.fromtimestamp(min(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                                    datetime.fromtimestamp(max(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, still open %d%s" % (
+            tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("open", 0), span))
+        for model, title in (("ALERT", "entry = price at the alert (candle close)"), ("EN", "entry = script EN (TradingView box)")):
+            lines.append(" %s: %s" % (model, title))
+            for e in range(3):
+                lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in trs if r[2] == e], model)))
+            lines.append(_bt_row("ALL msgs", bt_stats([r for r in trs if r[5]], model)))
+        lines.append(" Chase buckets (ALL msgs, ALERT entry): price already moved from EN when the alert was sent")
+        prim = [r for r in trs if r[5]]
+        for lo, hi, lab in ((-9e9, 0.0, "behind EN (<0R)"), (0.0, 0.25, "0 - 0.25R"), (0.25, 0.5, "0.25 - 0.5R"), (0.5, 1.0, "0.5 - 1R"), (1.0, 9e9, "above 1R")):
+            st = bt_stats([r for r in prim if lo <= r[12] < hi], "ALERT")
+            lines.append("   %-16s %s" % (lab, ("n=%d | win %.0f%% | avg %+.2fR | PF %.2f" % (st["n"], st["win"], st["avg"], min(st["pf"], 99.0))) if st else "-"))
+        lines.append("")
+    return lines
+
+
+def bt_write_csv(trades, path):
+    import csv
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R"]
+    for m in ("ALERT", "EN"):
+        head += ["%s_class" % m, "%s_stage" % m, "%s_exit_utc" % m, "%s_R" % m, "%s_R_thirds" % m, "%s_fee_R" % m, "%s_R_script_order" % m]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(head)
+        for r in trades:
+            row = list(r)
+            row[2] = ENG_NAMES[r[2]]
+            for k in (4, 15, 22):
+                row[k] = datetime.fromtimestamp(r[k] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            w.writerow(row)
+
+
+def run_backtest():
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the backtest needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    coins = sorted(syms, key=lambda x: -vol.get(x, 0))
+    if BT_COINS > 0:
+        coins = coins[:BT_COINS]
+    print("backtest: %d coins, timeframes %s, fee %.2f%%/side" % (len(coins), ",".join(BT_TFS), BT_FEE_PCT))
+    htf_days = min(1700, max(BT_CAPS[tf] for tf in BT_TFS) + 60)
+    from concurrent.futures import ProcessPoolExecutor
+    trades, counters = [], {}
+    pending = []
+    t0 = time.time()
+
+    def harvest(block):
+        for fu in list(pending):
+            if block or fu.done():
+                pending.remove(fu)
+                try:
+                    tr, cn = fu.result()
+                except Exception as err:
+                    print("worker error:", err)
+                    continue
+                trades.extend(tr)
+                tfk = tr[0][0] if tr else None
+                return_counts.append((fu_tf[fu], cn))
+
+    return_counts = []
+    fu_tf = {}
+    with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+        for idx, sym in enumerate(coins):
+            htf = fetch_hist(sym, "4h", htf_days, now_ts)
+            if len(htf) < 100:
+                continue
+            for tf in BT_TFS:
+                rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                if len(rows) < BT_MIN_BARS:
+                    continue
+                fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf))
+                fu_tf[fu] = tf
+                pending.append(fu)
+            if idx % 10 == 9:
+                print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
+            harvest(False)
+        harvest(True)
+    for tf, cn in return_counts:
+        agg = counters.setdefault(tf, {})
+        for k, v in cn.items():
+            agg[k] = agg.get(k, 0) + v
+    print("backtest finished in %d s | %d alert signals" % (time.time() - t0, len(trades)))
+    lines = bt_report(trades, counters, len(coins))
+    text = "\n".join(lines)
+    print("\n" + text)
+    try:
+        with open(os.path.join(BT_OUT_DIR, "bt_report.txt"), "w") as f:
+            f.write(text)
+        bt_write_csv(trades, os.path.join(BT_OUT_DIR, "bt_trades.csv"))
+        print("saved bt_report.txt and bt_trades.csv")
+    except Exception as err:
+        print("could not save files:", err)
+    chunk = ""
+    for ln in lines:
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -1528,6 +1937,8 @@ if __name__ == "__main__":
         list_symbols()
     elif a and a[0] == "--study":
         run_study()
+    elif a and a[0] == "--backtest":
+        run_backtest()
     elif a and a[0] == "--check" and len(a) >= 3:
         check(a[1].upper(), a[2].lower())
     elif a and a[0] == "--once":
