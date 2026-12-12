@@ -6,7 +6,7 @@ on:
   workflow_dispatch:                # manual "Run workflow" button (test) AND the outside timer (auto)
     inputs:
       mode:
-        description: "test = test message + last candle of every timeframe | auto = normal scan (outside timer) | study = research replay (no alerts)"
+        description: "test = test message + last candle of every timeframe | auto = normal scan (outside timer) | study = 5-minute replay (no alerts) | backtest = full history backtest (no alerts)"
         required: false
         default: "test"
         type: choice
@@ -14,6 +14,7 @@ on:
           - test
           - auto
           - study
+          - backtest
 
 concurrency:
   group: jk-scan
@@ -22,7 +23,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120
     env:
       GIT_DEFAULT_HASH: sha256     # this repo uses the SHA-256 git format
     steps:
@@ -55,7 +56,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
       - name: Scan all MEXC crypto perpetual futures
-        if: github.event.inputs.mode != 'study'
+        if: github.event.inputs.mode != 'study' && github.event.inputs.mode != 'backtest'
         run: python jk_bot.py --once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -80,6 +81,29 @@ jobs:
           STUDY_DAYS: '14'
           STUDY_COINS: '12'
           STUDY_TFS: '1h,4h'
+
+      - name: Backtest of the current bot (full history, sends the report to Telegram, files saved as artifact)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest'
+        run: python jk_bot.py --backtest
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          DATA_SOURCE: mexc
+          BT_TFS: '15m,1h,4h,1d,1w'
+          BT_COINS: '0'
+          BT_FEE_PCT: '0.06'
+          BT_OUT_DIR: '.'
+
+      - name: Save backtest files (download from the run page, Artifacts)
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-results
+          path: |
+            bt_report.txt
+            bt_trades.csv
+          retention-days: 14
 
       - name: Save memory
         if: always()
