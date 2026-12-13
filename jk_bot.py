@@ -18,6 +18,7 @@ Usage:
     python jk_bot.py --list-symbols     -> show which contracts are scanned / skipped as non-crypto
     python jk_bot.py --study            -> research: replay the last days at 5-minute steps (live candle behaviour)
     python jk_bot.py --backtest         -> research: replay the history with the current bot rules and follow every signal to its end
+    python jk_bot.py --backtest2        -> research v2: WEEX limit-order fees, filters, 1% risk account simulation
     python jk_bot.py --get-chat-id      -> print YOUR Telegram chat id (press START on your bot first)
 """
 import json
@@ -1917,6 +1918,362 @@ def run_backtest():
         tg_send(chunk)
 
 
+# ------------------------------------------------------------
+# BACKTEST v2 (research only). Same signals as v1 (the current bot rules), but:
+#  - fees of a LIMIT-order trader on WEEX (VIP 0 futures: maker 0.02%, taker 0.08%): entry and TP exits are limit (maker),
+#    stop-loss / break-even stop / opposite-signal exits are market (taker)
+#  - filter tables (side, SL size, BTC trend, coin liquidity, chase) with a "first 2/3 vs last 1/3 of the time" check
+#  - ACCOUNT simulation: risk 1% of the account per trade, max 5 open trades when the market is good, otherwise 1
+# ------------------------------------------------------------
+BT_MAKER_PCT = float(os.environ.get("BT_MAKER_PCT", "0.02"))
+BT_TAKER_PCT = float(os.environ.get("BT_TAKER_PCT", "0.08"))
+BT_RISK_PCT = float(os.environ.get("BT_RISK_PCT", "1.0"))
+BT_MAX_OPEN = int(os.environ.get("BT_MAX_OPEN", "5"))
+# trade tuple: 0 tf,1 coin,2 engine,3 side,4 signal candle open ts,5 is_message,6 EN,7 SL,8 TP1,9 TP2,10 TP3,11 alert price,12 moved_R,
+#   13 SL %,14 coin liquidity rank,15 BTC 4H trend (+1 above EMA200 / -1 below),16 BTC 1D trend (EMA50)
+#   ALERT block 17..25, EN block 26..34: cls, stage, entry_ts, exit_ts, R, R_thirds, cost_single_R, cost_thirds_R, R_script_order
+_B2 = {"ALERT": 17, "EN": 26}
+
+
+def _fee_costs(cls, stage, entry, risk):
+    mk, tk = BT_MAKER_PCT / 100.0, BT_TAKER_PCT / 100.0
+    k = entry / risk
+    cost_single = (mk + (mk if cls == "TP3" else tk)) * k
+    taker_part = 0.0 if cls == "TP3" else (3 - min(stage, 2)) / 3.0
+    cost_thirds = (mk + mk * (1.0 - taker_part) + tk * taker_part) * k
+    return cost_single, cost_thirds
+
+
+def _trend_state(closes, states, ts):
+    i = bisect_right(closes, ts) - 1
+    return states[i] if i >= 0 else 0
+
+
+def bt2_compute(args):
+    sym, name, tf, rows, htf_rows, rank, reg = args
+    tfmin = TF_MIN[tf]
+    tf_ms = tfmin * 60000
+    D = {"t": [int(r[0]) for r in rows], "o": [r[1] for r in rows], "h": [r[2] for r in rows],
+         "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
+    H = build_htf_full(htf_rows)
+    D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
+    events = simulate_bt(D, tfmin, tf)
+    by_bar = {}
+    for ev in events:
+        by_bar.setdefault(ev[0], []).append(ev)
+    cnt = {"raw": 0, "stale": 0, "conflict": 0, "sent": 0, "open": 0}
+    out = []
+    c, t = D["c"], D["t"]
+    for i in sorted(by_bar):
+        alertable = [e for e in by_bar[i] if ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C)]
+        if not alertable:
+            continue
+        cnt["raw"] += len(alertable)
+        if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
+            cnt["conflict"] += 1
+            continue
+        kept, seen = [], set()
+        for e in alertable:
+            if SKIP_STALE and (e[9] or not e[10]):
+                cnt["stale"] += 1
+                continue
+            key = (e[1], e[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(e)
+        first_of_side = {}
+        for e in kept:
+            first_of_side.setdefault(e[3], e)
+        alert_ts = t[i] + tf_ms
+        b4 = _trend_state(reg[0], reg[1], alert_ts)
+        b1 = _trend_state(reg[2], reg[3], alert_ts)
+        for e in kept:
+            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+            alert_px = c[i]
+            risk0 = abs(ep0 - sl0)
+            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px,
+                   (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0), risk0 / ep0 * 100.0, rank, b4, b1]
+            ok = True
+            for entry, entry_ts in ((alert_px, alert_ts), (ep0, t[i])):
+                st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
+                sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
+                if st is None or sc is None:
+                    ok = False
+                    break
+                risk = abs(entry - sl0)
+                cs, ct = _fee_costs(st[0], st[1], entry, risk)
+                row += [st[0], st[1], entry_ts, t[st[2]] + tf_ms, st[3], st[4], cs, ct, sc[3]]
+            if not ok:
+                continue
+            if row[17] == "OPEN":
+                cnt["open"] += 1
+            cnt["sent"] += 1
+            out.append(tuple(row))
+    return out, cnt
+
+
+def r_stats(trs, model):
+    o = _B2[model]
+    done = [r for r in trs if r[o] != "OPEN"]
+    n = len(done)
+    if n == 0:
+        return None
+    cls = {}
+    for r in done:
+        cls[r[o]] = cls.get(r[o], 0) + 1
+    net = [r[o + 4] - r[o + 6] for r in done]
+    nett = [r[o + 5] - r[o + 7] for r in done]
+    gp = sum(x for x in net if x > 0)
+    gl = -sum(x for x in net if x < 0)
+    return {"n": n, "cls": cls, "win": 100.0 * sum(1 for x in net if x > 0) / n, "avg": sum(net) / n, "avg_t": sum(nett) / n,
+            "pf": (gp / gl) if gl > 0 else float("inf"),
+            "r1": 100.0 * sum(1 for r in done if r[o + 1] >= 1) / n, "r2": 100.0 * sum(1 for r in done if r[o + 1] >= 2) / n,
+            "r3": 100.0 * sum(1 for r in done if r[o + 1] >= 3) / n}
+
+
+def acct_sim(trs, mode, model="ALERT"):
+    """Account with risk BT_RISK_PCT per trade. mode: single | max | reg4 | reg1d.
+    reg4 / reg1d = up to BT_MAX_OPEN trades while the market is 'good' (BTC trend agrees with the trade direction), else only 1."""
+    import heapq
+    o = _B2[model]
+    items = sorted([r for r in trs if r[o] != "OPEN"], key=lambda r: (r[o + 2], r[14]))
+    if not items:
+        return None
+    equity, peak, maxdd = 100.0, 100.0, 0.0
+    heap, seq = [], 0
+    taken = skipped = wins = 0
+    sumr = gp = gl = 0.0
+    streak = best = 0
+
+    def realize(upto):
+        nonlocal equity, peak, maxdd, wins, sumr, gp, gl, streak, best
+        while heap and heap[0][0] <= upto:
+            _, _, r_net, risk_amt = heapq.heappop(heap)
+            equity += r_net * risk_amt
+            peak = max(peak, equity)
+            maxdd = max(maxdd, (peak - equity) / peak * 100.0)
+            sumr += r_net
+            if r_net > 0:
+                wins += 1
+                gp += r_net
+                streak = 0
+            else:
+                gl += -r_net
+                streak += 1
+                best = max(best, streak)
+
+    for r in items:
+        realize(r[o + 2])
+        if mode == "single":
+            cap = 1
+        elif mode == "max":
+            cap = BT_MAX_OPEN
+        else:
+            st = r[15] if mode == "reg4" else r[16]
+            good = (r[3] == "LONG" and st > 0) or (r[3] == "SHORT" and st < 0)
+            cap = BT_MAX_OPEN if good else 1
+        if len(heap) < cap:
+            seq += 1
+            heapq.heappush(heap, (r[o + 3], seq, r[o + 4] - r[o + 6], equity * BT_RISK_PCT / 100.0))
+            taken += 1
+        else:
+            skipped += 1
+    realize(1e30)
+    years = max(1e-9, (max(r[o + 3] for r in items) - min(r[o + 2] for r in items)) / (365.25 * 86400000.0))
+    ret = equity / 100.0 - 1.0
+    if years < 0.25:
+        cagr = NAN                                   # too short a period to quote a yearly figure
+    elif equity > 0:
+        try:
+            cagr = ((equity / 100.0) ** (1.0 / years) - 1.0)
+        except OverflowError:
+            cagr = float("inf")
+    else:
+        cagr = -1.0
+    return {"taken": taken, "skipped": skipped, "win": 100.0 * wins / max(1, taken), "avg": sumr / max(1, taken),
+            "ret": ret * 100.0, "cagr": cagr * 100.0, "dd": maxdd, "streak": best, "pf": (gp / gl) if gl > 0 else float("inf"), "years": years}
+
+
+def _row2(label, st, extra=""):
+    if not st:
+        return "  %-10s no trades" % label
+    pc = lambda k: 100.0 * st["cls"].get(k, 0) / st["n"]
+    return "  %-10s n=%d | SL %.0f%% BE %.0f%% TP2s %.0f%% TP3 %.0f%% FLIP %.0f%% | reached TP1 %.0f%% TP2 %.0f%% TP3 %.0f%% | win %.0f%% | avg %+.2fR (thirds %+.2fR) | PF %.2f%s" % (
+        label, st["n"], pc("SL"), pc("BE"), pc("TP2s"), pc("TP3"), pc("FLIP"), st["r1"], st["r2"], st["r3"], st["win"], st["avg"], st["avg_t"], min(st["pf"], 99.0), extra)
+
+
+def _flt(label, trs, cut):
+    st = r_stats(trs, "ALERT")
+    if not st or st["n"] < 30:
+        return "   %-18s n=%d (too few)" % (label, len(trs))
+    a = r_stats([r for r in trs if r[4] <= cut], "ALERT")
+    b = r_stats([r for r in trs if r[4] > cut], "ALERT")
+    return "   %-18s n=%d | win %.0f%% | avg %+.2fR | PF %.2f | first 2/3: %s | last 1/3: %s" % (
+        label, st["n"], st["win"], st["avg"], min(st["pf"], 99.0),
+        ("%+.2fR" % a["avg"]) if a else "-", ("%+.2fR" % b["avg"]) if b else "-")
+
+
+def bt2_report(trades, counters, ncoins):
+    lines = ["BACKTEST v2 of the CURRENT bot (alert at candle close, stale skipped, opposite signals blocked) | MEXC | %d coins" % ncoins,
+             "Fees = WEEX VIP0 futures, limit-order trader: maker %.3f%%, taker %.3f%%. Entry + TP exits = maker, stop / break-even stop / flip = taker. Funding not included." % (BT_MAKER_PCT, BT_TAKER_PCT),
+             "Entry = the price at the ALERT (candle close), levels = the message levels. avg/PF are NET of fees. R = SL distance.",
+             "SL=stopped before TP1 | BE=TP1 then stopped at entry | TP2s=TP2 then stopped at TP1 | TP3 | FLIP=cancelled by an opposite signal.",
+             "Account: risk %.1f%% of the account per trade, compounding; 'good market' = BTC trend agrees with the trade direction." % BT_RISK_PCT, ""]
+    for tf in BT_TFS:
+        trs = [r for r in trades if r[0] == tf]
+        cn = counters.get(tf, {})
+        prim = [r for r in trs if r[5]]
+        if not trs:
+            lines += ["📈 %s | no data" % tf_label(tf), ""]
+            continue
+        ts_sorted = sorted(r[4] for r in trs)
+        cut = ts_sorted[int(len(ts_sorted) * 2 / 3)]
+        span = "%s to %s" % (datetime.fromtimestamp(ts_sorted[0] / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                             datetime.fromtimestamp(ts_sorted[-1] / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        lines.append("📈 %s | messages %d | skipped: stale %d, opposite %d | %s" % (tf_label(tf), len(prim), cn.get("stale", 0), cn.get("conflict", 0), span))
+        lines.append(" ENGINES (entry at alert price)")
+        for e in range(3):
+            lines.append(_row2(ENG_NAMES[e], r_stats([r for r in trs if r[2] == e], "ALERT")))
+        lines.append(_row2("ALL msgs", r_stats(prim, "ALERT")))
+        mo = [r for r in trs if r[2] == 2]
+        sa, se = r_stats(mo, "ALERT"), r_stats(mo, "EN")
+        if sa and se:
+            lines.append("  Momentum: alert at candle CLOSE avg %+.2fR PF %.2f | if alerted at candle OPEN (entry = EN) avg %+.2fR PF %.2f" % (
+                sa["avg"], min(sa["pf"], 99.0), se["avg"], min(se["pf"], 99.0)))
+        lines.append(" FILTERS on ALL msgs (n, win, avg R, PF | avg R in the first 2/3 of the period vs the last 1/3 - a real filter must work in both)")
+        lines.append(_flt("LONG", [r for r in prim if r[3] == "LONG"], cut))
+        lines.append(_flt("SHORT", [r for r in prim if r[3] == "SHORT"], cut))
+        if tf in ("15m", "1h"):
+            for lo, hi, lab in ((0, 1.5, "SL < 1.5%"), (1.5, 2.5, "SL 1.5-2.5%"), (2.5, 3.5, "SL 2.5-3.5%"), (3.5, 5, "SL 3.5-5%"), (5, 99, "SL > 5%")):
+                lines.append(_flt(lab, [r for r in prim if lo <= r[13] < hi], cut))
+        lines.append(_flt("BTC 4H agrees", [r for r in prim if (r[3] == "LONG" and r[15] > 0) or (r[3] == "SHORT" and r[15] < 0)], cut))
+        lines.append(_flt("BTC 4H against", [r for r in prim if (r[3] == "LONG" and r[15] < 0) or (r[3] == "SHORT" and r[15] > 0)], cut))
+        lines.append(_flt("BTC 1D agrees", [r for r in prim if (r[3] == "LONG" and r[16] > 0) or (r[3] == "SHORT" and r[16] < 0)], cut))
+        lines.append(_flt("BTC 1D against", [r for r in prim if (r[3] == "LONG" and r[16] < 0) or (r[3] == "SHORT" and r[16] > 0)], cut))
+        for lo, hi, lab in ((0, 10, "top 10 by volume"), (10, 30, "volume rank 11-30"), (30, 9999, "volume rank 31+")):
+            lines.append(_flt(lab, [r for r in prim if lo <= r[14] < hi], cut))
+        for lo, hi, lab in ((-9e9, 0.0, "moved <0R at alert"), (0.0, 0.25, "moved 0-0.25R"), (0.25, 0.5, "moved 0.25-0.5R"), (0.5, 9e9, "moved >0.5R")):
+            lines.append(_flt(lab, [r for r in prim if lo <= r[12] < hi], cut))
+        lines.append(" ACCOUNT (ALL msgs, risk %.1f%% per trade, start 100)" % BT_RISK_PCT)
+        for mode, lab in (("single", "1 trade at a time"), ("max", "max %d open always" % BT_MAX_OPEN),
+                          ("reg4", "%d if BTC 4H agrees else 1" % BT_MAX_OPEN), ("reg1d", "%d if BTC 1D agrees else 1" % BT_MAX_OPEN)):
+            a = acct_sim(prim, mode)
+            if not a:
+                continue
+            yr = ("%+.0f%%/yr" % a["cagr"]) if a["cagr"] == a["cagr"] and abs(a["cagr"]) != float("inf") else "n/a"
+            lines.append("   %-24s taken %d skipped %d | win %.0f%% | avg %+.2fR | account %+.0f%% (%s) | maxDD -%.0f%% | worst losing run %d" % (
+                lab, a["taken"], a["skipped"], a["win"], a["avg"], a["ret"], yr, a["dd"], a["streak"]))
+        lines.append("")
+    return lines
+
+
+def bt2_write_csv(trades, path):
+    import csv
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R",
+            "SL_pct", "volume_rank", "btc4h_trend", "btc1d_trend"]
+    for m in ("ALERT", "EN"):
+        head += ["%s_class" % m, "%s_stage" % m, "%s_entry_utc" % m, "%s_exit_utc" % m, "%s_R" % m, "%s_R_thirds" % m,
+                 "%s_fee_R" % m, "%s_fee_R_thirds" % m, "%s_R_script_order" % m]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(head)
+        for r in trades:
+            row = list(r)
+            row[2] = ENG_NAMES[r[2]]
+            for k in (4, 19, 20, 28, 29):
+                row[k] = datetime.fromtimestamp(r[k] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            w.writerow(row)
+
+
+def run_backtest2():
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the backtest needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    coins = sorted(syms, key=lambda x: -vol.get(x, 0))
+    if BT_COINS > 0:
+        coins = coins[:BT_COINS]
+    htf_days = min(1700, max(BT_CAPS[tf] for tf in BT_TFS) + 60)
+    print("backtest v2: %d coins, timeframes %s | fees maker %.3f%% taker %.3f%%" % (len(coins), ",".join(BT_TFS), BT_MAKER_PCT, BT_TAKER_PCT))
+    # BTC market trend (4H close vs EMA200, 1D close vs EMA50)
+    def trend(rows, tf_ms, n):
+        cl = [r[4] for r in rows]
+        em = ema(cl, n)
+        return [r[0] + tf_ms for r in rows], [0 if em[i] != em[i] else (1 if cl[i] > em[i] else -1) for i in range(len(cl))]
+    b4 = fetch_hist("BTC_USDT", "4h", htf_days, now_ts)
+    b1 = fetch_hist("BTC_USDT", "1d", min(1700, htf_days), now_ts)
+    reg = trend(b4, 4 * 3600000, 200) + trend(b1, 86400000, 50)
+    print("BTC trend data: %d x 4h, %d x 1d" % (len(b4), len(b1)))
+    from concurrent.futures import ProcessPoolExecutor
+    trades, return_counts, fu_tf, pending = [], [], {}, []
+    t0 = time.time()
+
+    def harvest(block):
+        for fu in list(pending):
+            if block or fu.done():
+                pending.remove(fu)
+                try:
+                    tr, cn = fu.result()
+                except Exception as err:
+                    print("worker error:", err)
+                    continue
+                trades.extend(tr)
+                return_counts.append((fu_tf[fu], cn))
+
+    with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+        for idx, sym in enumerate(coins):
+            htf = fetch_hist(sym, "4h", htf_days, now_ts)
+            if len(htf) < 100:
+                continue
+            for tf in BT_TFS:
+                rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                if len(rows) < BT_MIN_BARS:
+                    continue
+                fu = ex.submit(bt2_compute, (sym, syms[sym]["name"], tf, rows, htf, idx, reg))
+                fu_tf[fu] = tf
+                pending.append(fu)
+            if idx % 10 == 9:
+                print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
+            harvest(False)
+        harvest(True)
+    counters = {}
+    for tf, cn in return_counts:
+        agg = counters.setdefault(tf, {})
+        for k, v in cn.items():
+            agg[k] = agg.get(k, 0) + v
+    print("backtest v2 finished in %d s | %d signals" % (time.time() - t0, len(trades)))
+    lines = bt2_report(trades, counters, len(coins))
+    text = "\n".join(lines)
+    print("\n" + text)
+    try:
+        with open(os.path.join(BT_OUT_DIR, "bt2_report.txt"), "w") as f:
+            f.write(text)
+        bt2_write_csv(trades, os.path.join(BT_OUT_DIR, "bt2_trades.csv"))
+        print("saved bt2_report.txt and bt2_trades.csv")
+    except Exception as err:
+        print("could not save files:", err)
+    chunk = ""
+    for ln in lines:
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+
 if __name__ == "__main__":
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -1939,6 +2296,8 @@ if __name__ == "__main__":
         run_study()
     elif a and a[0] == "--backtest":
         run_backtest()
+    elif a and a[0] == "--backtest2":
+        run_backtest2()
     elif a and a[0] == "--check" and len(a) >= 3:
         check(a[1].upper(), a[2].lower())
     elif a and a[0] == "--once":
