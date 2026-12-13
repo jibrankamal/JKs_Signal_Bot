@@ -1037,7 +1037,8 @@ def scan_symbol(sym, tf, now_ts):
     ev = simulate(D, TF_MIN[tf], tf)
     last_i = len(D["c"]) - 1
     if BLOCK_OPPOSITE_SAME_TF:
-        sides = set(e[3] for e in ev if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C))
+        # FIX: stale signals do NOT block fresh opposite signals - only FRESH (not stale) signals on same candle/TF block each other
+        sides = set(e[3] for e in ev if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C) and not (SKIP_STALE and (e[9] or not e[10])))
         if len(sides) > 1:                          # LONG and SHORT on the same candle = same entry price: no trade
             CONFLICT[0] += 1
             return None
@@ -1705,9 +1706,11 @@ def bt_compute(args):
         if not alertable:
             continue
         cnt["raw"] += len(alertable)
-        if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
-            cnt["conflict"] += 1
-            continue
+        if BLOCK_OPPOSITE_SAME_TF:
+            fresh_sides = set(e[3] for e in alertable if not (SKIP_STALE and (e[9] or not e[10])))
+            if len(fresh_sides) > 1:
+                cnt["conflict"] += 1
+                continue
         kept, seen = [], set()
         for e in alertable:
             if SKIP_STALE and (e[9] or not e[10]):
