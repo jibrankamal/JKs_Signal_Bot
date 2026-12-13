@@ -19,6 +19,7 @@ Usage:
     python jk_bot.py --study            -> research: replay the last days at 5-minute steps (live candle behaviour)
     python jk_bot.py --backtest         -> research: replay the history with the current bot rules and follow every signal to its end
     python jk_bot.py --backtest2        -> research v2: WEEX limit-order fees, filters, 1% risk account simulation
+    python jk_bot.py --backtest3        -> research v3: SIGNAL QUALITY (TP1 before SL, reach TP2/TP3, flips, opposite signals)
     python jk_bot.py --get-chat-id      -> print YOUR Telegram chat id (press START on your bot first)
 """
 import json
@@ -1037,8 +1038,7 @@ def scan_symbol(sym, tf, now_ts):
     ev = simulate(D, TF_MIN[tf], tf)
     last_i = len(D["c"]) - 1
     if BLOCK_OPPOSITE_SAME_TF:
-        # FIX: stale signals do NOT block fresh opposite signals - only FRESH (not stale) signals on same candle/TF block each other
-        sides = set(e[3] for e in ev if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C) and not (SKIP_STALE and (e[9] or not e[10])))
+        sides = set(e[3] for e in ev if e[0] == last_i and ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C))
         if len(sides) > 1:                          # LONG and SHORT on the same candle = same entry price: no trade
             CONFLICT[0] += 1
             return None
@@ -1519,7 +1519,7 @@ def run_study():
 #   EN    = you enter at the script's EN (the previous close = what the TradingView box shows)
 # Trade management = the script's own: SL -> entry after TP1, SL -> TP1 after TP2, exit at TP3.
 # ------------------------------------------------------------
-BT_TFS = [x for x in os.environ.get("BT_TFS", "15m,1h,4h,1d,1w").split(",") if x]
+BT_TFS = [x for x in os.environ.get("BT_TFS", "1h,4h,1d,1w").split(",") if x]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
 BT_CAPS = {"15m": 90, "1h": 365, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
@@ -1706,11 +1706,9 @@ def bt_compute(args):
         if not alertable:
             continue
         cnt["raw"] += len(alertable)
-        if BLOCK_OPPOSITE_SAME_TF:
-            fresh_sides = set(e[3] for e in alertable if not (SKIP_STALE and (e[9] or not e[10])))
-            if len(fresh_sides) > 1:
-                cnt["conflict"] += 1
-                continue
+        if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
+            cnt["conflict"] += 1
+            continue
         kept, seen = [], set()
         for e in alertable:
             if SKIP_STALE and (e[9] or not e[10]):
@@ -2277,34 +2275,29 @@ def run_backtest2():
         tg_send(chunk)
 
 
-if __name__ == "__main__":
-    try:
-        sys.stdout.reconfigure(line_buffering=True)
-    except Exception:
-        pass
-    a = sys.argv[1:]
-    if a and a[0] == "--test-telegram":
-        m = "✅ Test message from JK Signal Bot"
-        r1 = tg_only(m) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
-        r2 = ntfy_send(m)
-        print("Telegram:", "OK" if r1 else "FAILED (token / chat id missing or wrong)")
-        print("ntfy    :", "OK" if r2 else ("FAILED" if NTFY_TOPIC else "disabled"))
-        if not (r1 or r2):
-            sys.exit(1)
-    elif a and a[0] == "--get-chat-id":
-        get_chat_id()
-    elif a and a[0] == "--list-symbols":
-        list_symbols()
-    elif a and a[0] == "--study":
-        run_study()
-    elif a and a[0] == "--backtest":
-        run_backtest()
-    elif a and a[0] == "--backtest2":
-        run_backtest2()
-    elif a and a[0] == "--check" and len(a) >= 3:
-        check(a[1].upper(), a[2].lower())
-    elif a and a[0] == "--once":
-        run_forever(once=True)
-    else:
-        start_health_server()
-        run_forever()
+# ------------------------------------------------------------
+# BACKTEST v3 = SIGNAL QUALITY (research only). No account, no trade cap, no flips as exits.
+# Every FRESH signal of the bot (stale ones already removed) is followed from the next candle with its ORIGINAL stop-loss (never moved):
+#   TP1 before SL  = the 1:1 win     |  SL before TP1 = the 1:1 loss
+#   reach TP2 / TP3 = price touched that level before the stop-loss (stop never moved)
+# If one candle touches both the stop and a target, the stop counts first (conservative).
+# Every signal is tagged so the opposite-signal rule can be judged with data:
+#   clean | conflict (fresh LONG and fresh SHORT on the same bar, split into "flip signal" or not) | opposite signal was stale
+# A "flip signal" = a new signal that cancels (Slot D) an older opposite trade of the same engine.
+# ------------------------------------------------------------
+# signal tuple: 0 tf,1 coin,2 engine,3 runner(0 main / 4 fast),4 side,5 ts,6 EN,7 SL,8 TP1,9 TP2,10 TP3,11 alert price,12 moved_R,13 SL %,
+#               14 is_flip,15 group(0 clean,1 conflict-not-flip,2 conflict-flip,3 opposite-stale),16 is_message,
+#               17 stage(-1 open,0 SL,1 TP1,2 TP2,3 TP3),18 R to TP1 from ALERT price,19 edge ALERT (net R of a TP1-or-SL trade),20 R to TP1 from EN,21 edge EN
+
+
+def race_stage(D, i, side, sl0, t1, t2, t3):
+    h, l = D["h"], D["l"]
+    long_ = side == "LONG"
+    stage = 0
+    for j in range(i + 1, len(h)):
+        hi, lo = h[j], l[j]
+        if (lo <= sl0) if long_ else (hi >= sl0):
+            return stage
+        if long_:
+            if hi >= t3:
+       
