@@ -2300,4 +2300,286 @@ def race_stage(D, i, side, sl0, t1, t2, t3):
             return stage
         if long_:
             if hi >= t3:
+                return 3
+            if hi >= t2:
+                stage = max(stage, 2)
+            elif hi >= t1:
+                stage = max(stage, 1)
+        else:
+            if lo <= t3:
+                return 3
+            if lo <= t2:
+                stage = max(stage, 2)
+            elif lo <= t1:
+                stage = max(stage, 1)
+    return -1
+
+
+def tp1_edge(entry, sl0, t1, side, stage):
+    """net R of a trade that is closed at TP1 or at the stop (RR 1:1 style), fees of a limit-order trader."""
+    risk = abs(entry - sl0)
+    sgn = 1.0 if side == "LONG" else -1.0
+    r1 = sgn * (t1 - entry) / risk
+    mk, tk = BT_MAKER_PCT / 100.0, BT_TAKER_PCT / 100.0
+    k = entry / risk
+    if stage >= 1:
+        return r1, r1 - (mk + mk) * k
+    return r1, -1.0 - (mk + tk) * k
+
+
+def bt3_compute(args):
+    sym, name, tf, rows, htf_rows = args
+    tfmin = TF_MIN[tf]
+    tf_ms = tfmin * 60000
+    D = {"t": [int(r[0]) for r in rows], "o": [r[1] for r in rows], "h": [r[2] for r in rows],
+         "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
+    H = build_htf_full(htf_rows)
+    D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
+    events = simulate_bt(D, tfmin, tf)
+    flip_set = set()
+    for ev in events:
+        if ev[12] is not None:                       # this trade was cancelled by an opposite signal of the same engine and slot
+            flip_set.add((ev[1], ev[2], ev[12], "SHORT" if ev[3] == "LONG" else "LONG"))
+    by_bar = {}
+    for ev in events:
+        by_bar.setdefault(ev[0], []).append(ev)
+    cnt = {"stale": 0, "open": 0, "signals": 0}
+    out = []
+    c, t = D["c"], D["t"]
+    for i in sorted(by_bar):
+        alertable = [e for e in by_bar[i] if ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C)]
+        kept, seen, stale_sides = [], set(), set()
+        for e in alertable:
+            if SKIP_STALE and (e[9] or not e[10]):
+                cnt["stale"] += 1
+                stale_sides.add(e[3])
+                continue
+            key = (e[1], e[3])
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(e)
+        if not kept:
+            continue
+        fresh_sides = set(e[3] for e in kept)
+        first_of_side = {}
+        for e in kept:
+            first_of_side.setdefault(e[3], e)
+        for e in kept:
+            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+            opp = "SHORT" if side == "LONG" else "LONG"
+            flip = (e[1], e[2], i, side) in flip_set
+            if opp in fresh_sides:
+                grp = 2 if flip else 1
+            elif opp in stale_sides:
+                grp = 3
+            else:
+                grp = 0
+            stage = race_stage(D, i, side, sl0, t1, t2, t3)
+            alert_px = c[i]
+            risk0 = abs(ep0 - sl0)
+            if stage < 0:
+                cnt["open"] += 1
+                continue
+            r1a, ea = tp1_edge(alert_px, sl0, t1, side, stage)
+            r1e, ee = tp1_edge(ep0, sl0, t1, side, stage)
+            cnt["signals"] += 1
+            out.append((tf, name, e[1], e[2], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
+                        (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0), risk0 / ep0 * 100.0,
+                        1 if flip else 0, grp, 1 if first_of_side[side] is e else 0, stage, r1a, ea, r1e, ee))
+    return out, cnt
+
+
+def q_stats(rows):
+    n = len(rows)
+    if n == 0:
+        return None
+    return {"n": n, "p1": 100.0 * sum(1 for r in rows if r[17] >= 1) / n, "sl": 100.0 * sum(1 for r in rows if r[17] == 0) / n,
+            "p2": 100.0 * sum(1 for r in rows if r[17] >= 2) / n, "p3": 100.0 * sum(1 for r in rows if r[17] == 3) / n,
+            "r1a": sum(r[18] for r in rows) / n, "ea": sum(r[19] for r in rows) / n, "ee": sum(r[21] for r in rows) / n}
+
+
+def _q(label, rows, cut=None, entry_en=True):
+    st = q_stats(rows)
+    if not st:
+        return "  %-26s no signals" % label
+    txt = "  %-26s n=%d | TP1 before SL %.0f%% (SL first %.0f%%) | reached TP2 %.0f%% TP3 %.0f%% | TP1 is %.2fR away at alert | edge %+.2fR" % (
+        label, st["n"], st["p1"], st["sl"], st["p2"], st["p3"], st["r1a"], st["ea"])
+    if entry_en:
+        txt += " (if entry = EN: %+.2fR)" % st["ee"]
+    if cut is not None:
+        a = q_stats([r for r in rows if r[5] <= cut])
+        b = q_stats([r for r in rows if r[5] > cut])
+        txt += " | first 2/3 %s, last 1/3 %s" % (("%+.2fR" % a["ea"]) if a else "-", ("%+.2fR" % b["ea"]) if b else "-")
+    return txt
+
+
+def bt3_report(sigs, counters, ncoins):
+    lines = ["SIGNAL QUALITY of the CURRENT bot | MEXC | %d coins | 1:1 style: every fresh signal is followed with its ORIGINAL stop-loss (never moved)" % ncoins,
+             "TP1 before SL = win of a 1:1 trade. 'reached TP2/TP3' = price touched that level before the stop-loss. Same candle touching stop and target = stop first.",
+             "edge = average NET result in R of a trade closed at TP1 or at the stop (fees: limit entry and TP maker %.3f%%, stop taker %.3f%%); at 1%% risk +0.05R = +0.05%% of the account per trade." % (BT_MAKER_PCT, BT_TAKER_PCT),
+             "'TP1 is xR away at alert' = reward/risk left when the message arrives (1.00 would be a perfect 1:1).", ""]
+    names = ("Sniper", "Elite", "Momentum")
+    for tf in BT_TFS:
+        rows = [r for r in sigs if r[0] == tf]
+        cn = counters.get(tf, {})
+        if not rows:
+            lines += ["📈 %s no data" % tf_label(tf), ""]
+            continue
+        tss = sorted(r[5] for r in rows)
+        cut = tss[int(len(tss) * 2 / 3)]
+        span = "%s to %s" % (datetime.fromtimestamp(tss[0] / 1000, timezone.utc).strftime("%Y-%m-%d"), datetime.fromtimestamp(tss[-1] / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        lines.append("📈 %s | fresh signals %d (stale skipped %d, not finished yet %d) | %s" % (tf_label(tf), len(rows), cn.get("stale", 0), cn.get("open", 0), span))
+        lines.append(" A) BY ENGINE")
+        for e in range(3):
+            lines.append(_q(names[e], [r for r in rows if r[2] == e]))
+        lines.append(_q("ALL messages", [r for r in rows if r[16]], cut))
+        lines.append(" B) BY SLOT (Main = ATR slot, Fast = Slot C 'catch every signal')")
+        for e in range(3):
+            for rn, lab in ((0, "Main"), (4, "Fast")):
+                lines.append(_q("%s %s" % (names[e], lab), [r for r in rows if r[2] == e and r[3] == rn], entry_en=False))
+        lines.append(" C) FLIP signals (a new signal that cancelled an older opposite trade of the same engine) vs normal new signals")
+        for e in range(3):
+            lines.append(_q("%s normal" % names[e], [r for r in rows if r[2] == e and not r[14]], entry_en=False))
+            lines.append(_q("%s flip" % names[e], [r for r in rows if r[2] == e and r[14]], entry_en=False))
+        lines.append(" D) OPPOSITE-SIGNAL cases (same coin, same bar)")
+        lines.append(_q("clean (no opposite)", [r for r in rows if r[15] == 0], entry_en=False))
+        lines.append(_q("fresh LONG vs fresh SHORT", [r for r in rows if r[15] == 1], entry_en=False))
+        lines.append(_q("same, but this is a flip", [r for r in rows if r[15] == 2], entry_en=False))
+        lines.append(_q("opposite one was stale", [r for r in rows if r[15] == 3], entry_en=False))
+        lines.append(" E) BY SIDE")
+        lines.append(_q("LONG", [r for r in rows if r[4] == "LONG"], cut, False))
+        lines.append(_q("SHORT", [r for r in rows if r[4] == "SHORT"], cut, False))
+        lines.append("")
+    return lines
+
+
+def bt3_write_csv(sigs, path):
+    import csv
+    head = ["tf", "coin", "engine", "slot", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "SL_pct",
+            "is_flip", "group", "is_message", "stage(0=SL,1=TP1,2=TP2,3=TP3)", "R_to_TP1_from_alert", "edge_alert_R", "R_to_TP1_from_EN", "edge_EN_R"]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(head)
+        for r in sigs:
+            row = list(r)
+            row[2] = ENG_NAMES[r[2]]
+            row[3] = "Fast" if r[3] == 4 else "Main"
+            row[5] = datetime.fromtimestamp(r[5] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
+            w.writerow(row)
+
+
+def run_backtest3():
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the backtest needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    coins = sorted(syms, key=lambda x: -vol.get(x, 0))
+    if BT_COINS > 0:
+        coins = coins[:BT_COINS]
+    htf_days = min(1700, max(BT_CAPS[tf] for tf in BT_TFS) + 60)
+    print("signal-quality backtest: %d coins, timeframes %s" % (len(coins), ",".join(BT_TFS)))
+    from concurrent.futures import ProcessPoolExecutor
+    sigs, return_counts, fu_tf, pending = [], [], {}, []
+    t0 = time.time()
+
+    def harvest(block):
+        for fu in list(pending):
+            if block or fu.done():
+                pending.remove(fu)
+                try:
+                    tr, cn = fu.result()
+                except Exception as err:
+                    print("worker error:", err)
+                    continue
+                sigs.extend(tr)
+                return_counts.append((fu_tf[fu], cn))
+
+    with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+        for idx, sym in enumerate(coins):
+            htf = fetch_hist(sym, "4h", htf_days, now_ts)
+            if len(htf) < 100:
+                continue
+            for tf in BT_TFS:
+                rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                if len(rows) < BT_MIN_BARS:
+                    continue
+                fu = ex.submit(bt3_compute, (sym, syms[sym]["name"], tf, rows, htf))
+                fu_tf[fu] = tf
+                pending.append(fu)
+            if idx % 10 == 9:
+                print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
+            harvest(False)
+        harvest(True)
+    counters = {}
+    for tf, cn in return_counts:
+        agg = counters.setdefault(tf, {})
+        for k, v in cn.items():
+            agg[k] = agg.get(k, 0) + v
+    print("finished in %d s | %d signals" % (time.time() - t0, len(sigs)))
+    lines = bt3_report(sigs, counters, len(coins))
+    text = "\n".join(lines)
+    print("\n" + text)
+    try:
+        with open(os.path.join(BT_OUT_DIR, "bt3_report.txt"), "w") as f:
+            f.write(text)
+        bt3_write_csv(sigs, os.path.join(BT_OUT_DIR, "bt3_signals.csv"))
+        print("saved bt3_report.txt and bt3_signals.csv")
+    except Exception as err:
+        print("could not save files:", err)
+    chunk = ""
+    for ln in lines:
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    a = sys.argv[1:]
+    if a and a[0] == "--test-telegram":
+        m = "✅ Test message from JK Signal Bot"
+        r1 = tg_only(m) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
+        r2 = ntfy_send(m)
+        print("Telegram:", "OK" if r1 else "FAILED (token / chat id missing or wrong)")
+        print("ntfy    :", "OK" if r2 else ("FAILED" if NTFY_TOPIC else "disabled"))
+        if not (r1 or r2):
+            sys.exit(1)
+    elif a and a[0] == "--get-chat-id":
+        get_chat_id()
+    elif a and a[0] == "--list-symbols":
+        list_symbols()
+    elif a and a[0] == "--study":
+        run_study()
+    elif a and a[0] == "--backtest":
+        run_backtest()
+    elif a and a[0] == "--backtest2":
+        run_backtest2()
+    elif a and a[0] == "--backtest3":
+        run_backtest3()
+    elif a and a[0] == "--check" and len(a) >= 3:
+        check(a[1].upper(), a[2].lower())
+    elif a and a[0] == "--once":
+        run_forever(once=True)
+    else:
+        start_health_server()
+        run_forever()
+
        
