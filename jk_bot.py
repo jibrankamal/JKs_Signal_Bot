@@ -1884,7 +1884,7 @@ def run_backtest():
     if BT_COINS > 0:
         coins = coins[:BT_COINS]
     print("backtest: %d coins, timeframes %s, fee %.2f%%/side" % (len(coins), ",".join(BT_TFS), BT_FEE_PCT))
-    htf_days = 200
+    htf_days = 400
     from concurrent.futures import ProcessPoolExecutor
     trades, counters = [], {}
     pending = []
