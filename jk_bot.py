@@ -1731,7 +1731,7 @@ def bt_compute(args):
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
             open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
-        for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
+            for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
                 st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
                 sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
                 if st is None or sc is None:
