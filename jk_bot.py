@@ -112,7 +112,7 @@ WORKERS = 4
 DELAY_AFTER_CLOSE = 6          # seconds to wait after candle close before scanning
 BASE = os.environ.get("BINANCE_BASE", "https://fapi.binance.com")
 WEEX_BASE = "https://api-contract.weex.com"
-MEXC_BASE = "https://contract.mexc.com"
+MEXC_BASES = ["https://contract.mexc.com", "https://api.mexc.com", "https://futures.mexc.com"]
 MEXC_REAL = os.environ.get("MEXC_REAL", "0") == "1"   # 1 = use MEXC realOpen/realHigh/... instead of the normal candle fields
 ONCE_WINDOW = int(os.environ.get("ONCE_WINDOW", "1800"))   # --once: only scan candles that closed within this many seconds
 FORCE_RESCAN = os.environ.get("FORCE_RESCAN", "0") == "1"      # manual test run: ignore "already sent / already scanned" memory
@@ -566,42 +566,42 @@ _MLAST = [0.0]
 
 def mexc_get(path, params=None):
     """MEXC futures public API (limit 20 requests / 2 s -> we stay near 7 / s). Returns the JSON dict or None."""
-    for attempt in range(5):
-        with _MLOCK:
-            wait = _MLAST[0] + 0.14 - time.time()
-            if wait > 0:
-                time.sleep(wait)
-            _MLAST[0] = time.time()
-        try:
-            r = SESSION.get(MEXC_BASE + path, params=params, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-        except requests.RequestException as ex:
-            LAST_ERR[0] = "MEXC network error: %s" % str(ex)[:120]
-            time.sleep(2 * (attempt + 1))
-            continue
-        if r.status_code == 200:
+    for base in MEXC_BASES:
+        for attempt in range(3):
+            with _MLOCK:
+                wait = _MLAST[0] + 0.14 - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                _MLAST[0] = time.time()
             try:
-                js = r.json()
-            except ValueError:
-                LAST_ERR[0] = "MEXC answered 200 but not JSON: %s" % r.text[:120].replace("\n", " ")
-                time.sleep(2)
+                r = SESSION.get(base + path, params=params, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            except requests.RequestException as ex:
+                LAST_ERR[0] = "MEXC network error: %s" % str(ex)[:120]
+                time.sleep(2 * (attempt + 1))
                 continue
-            if isinstance(js, dict) and js.get("success") is False:
-                msg = str(js.get("message") or js.get("msg") or "")
-                LAST_ERR[0] = "MEXC code %s: %s" % (js.get("code"), msg[:120])
-                if "frequen" in msg.lower() or "limit" in msg.lower() or js.get("code") in (429, 510):
-                    time.sleep(3 * (attempt + 1))
+            if r.status_code == 200:
+                try:
+                    js = r.json()
+                except ValueError:
+                    LAST_ERR[0] = "MEXC answered 200 but not JSON: %s" % r.text[:120].replace("\n", " ")
+                    time.sleep(2)
                     continue
-                return None
-            return js
-        LAST_ERR[0] = "MEXC HTTP %d on %s: %s" % (r.status_code, path, r.text[:120].replace("\n", " "))
-        if r.status_code == 429:
-            time.sleep(5 * (attempt + 1))
-            continue
-        if r.status_code in (403, 451):
-            raise RuntimeError("MEXC API blocked from this network/server (HTTP %d)" % r.status_code)
-        time.sleep(2)
-    return None
-
+                if isinstance(js, dict) and js.get("success") is False:
+                    msg = str(js.get("message") or js.get("msg") or "")
+                    LAST_ERR[0] = "MEXC code %s: %s" % (js.get("code"), msg[:120])
+                    if "frequen" in msg.lower() or "limit" in msg.lower() or js.get("code") in (429, 510):
+                        time.sleep(3 * (attempt + 1))
+                        continue
+                    return None
+                return js
+            LAST_ERR[0] = "MEXC HTTP %d on %s via %s: %s" % (r.status_code, path, base, r.text[:120].replace("\n", " "))
+            if r.status_code == 429:
+                time.sleep(5 * (attempt + 1))
+                continue
+            if r.status_code in (403, 451):
+                break
+            time.sleep(2)
+    raise RuntimeError("MEXC API blocked from this network/server on all domains (HTTP 403/451)")
 
 def mexc_crypto_check(x):
     base = str(x.get("baseCoin", "")).upper()
