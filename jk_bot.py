@@ -1850,7 +1850,7 @@ def bt_report(trades, counters, ncoins):
 
 def bt_write_csv(trades, path):
     import csv
-    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "is_bot"]
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "is_bot", "moved_R"]
     for m in ("EN", "ALERT", "OPEN"):
         head += ["%s_class" % m, "%s_stage" % m, "%s_exit_utc" % m, "%s_R" % m, "%s_R_thirds" % m, "%s_fee_R" % m, "%s_R_script_order" % m]
     with open(path, "w", newline="") as f:
