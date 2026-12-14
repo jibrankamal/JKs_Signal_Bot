@@ -6,7 +6,7 @@ on:
   workflow_dispatch:                # manual "Run workflow" button (test) AND the outside timer (auto)
     inputs:
       mode:
-        description: "test = test message + last candle of every timeframe | auto = normal scan (outside timer) | study = 5-minute replay (no alerts) | backtest = v1 | backtest2 = v2 fees/filters/account | backtest3 = v3 SIGNAL QUALITY (no alerts)"
+        description: "test = test message + last candle of every timeframe | auto = normal scan (outside timer) | study = 5-minute replay (no alerts) | backtest = SIGNAL QUALITY (no alerts)"
         required: false
         default: "test"
         type: choice
