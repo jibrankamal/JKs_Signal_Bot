@@ -1945,7 +1945,7 @@ def run_backtest():
     if chunk.strip():
         tg_send(chunk)
 
-  if __name__ == "__main__":
+if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] == "--test-telegram":
         m = "✅ Test message from JK Signal Bot"
