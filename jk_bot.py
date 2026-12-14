@@ -1544,7 +1544,7 @@ def fetch_hist(sym, tf, days, now_ts):
     a = end - int(days * 86400)
     rows = {}
     while a < end:
-        b = min(end, a + 1900 * tf_s)
+        b = min(end, a + 900 * tf_s)
         js = mexc_get("/api/v1/contract/kline/" + sym, {"interval": mi, "start": a, "end": b})
         d = js.get("data") if isinstance(js, dict) else None
         if isinstance(d, dict) and d.get("time"):
