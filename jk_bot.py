@@ -17,9 +17,7 @@ Usage:
     python jk_bot.py --check BTCUSDT 1h -> print the last signals of one coin (compare with TradingView)
     python jk_bot.py --list-symbols     -> show which contracts are scanned / skipped as non-crypto
     python jk_bot.py --study            -> research: replay the last days at 5-minute steps (live candle behaviour)
-    python jk_bot.py --backtest         -> research: replay the history with the current bot rules and follow every signal to its end
-    python jk_bot.py --backtest2        -> research v2: WEEX limit-order fees, filters, 1% risk account simulation
-    python jk_bot.py --backtest3        -> research v3: SIGNAL QUALITY (TP1 before SL, reach TP2/TP3, flips, opposite signals)
+    python jk_bot.py --backtest         -> research: 2-Layer - Pine Mode + Bot Mode + X
     python jk_bot.py --get-chat-id      -> print YOUR Telegram chat id (press START on your bot first)
 """
 import json
@@ -1712,7 +1710,6 @@ def bt_compute(args):
         cnt["raw"] += len(alertable)
         if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
             cnt["conflict"] += 1
-            continue
         kept, seen = [], set()
         for e in alertable:
             if SKIP_STALE and (e[9] or not e[10]):
@@ -1726,14 +1723,38 @@ def bt_compute(args):
         first_of_side = {}
         for e in kept:
             first_of_side.setdefault(e[3], e)
-        for e in kept:
+        for e in alertable:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px]
+            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
             risk0 = abs(ep0 - sl0)
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
-            for entry in (alert_px, ep0):                                                       # ALERT model first, then EN model
+            open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
+        for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
+                st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
+                sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
+                if st is None or sc is None:
+                    ok = False
+                    break
+                risk = abs(entry - sl0)
+                cost = 2.0 * BT_FEE_PCT / 100.0 * entry / risk
+                row += [st[0], st[1], t[st[2]], st[3], st[4], cost, sc[3]]
+            if not ok:
+                continue
+            if row[14] == "OPEN":
+                cnt["open"] += 1
+            cnt["sent"] += 1
+            out.append(tuple(row))
+        for e in kept:
+            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+            alert_px = c[i]
+            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
+            risk0 = abs(ep0 - sl0)
+            row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
+            ok = True
+            open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
+        for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
                 st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
                 sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
                 if st is None or sc is None:
@@ -1753,7 +1774,7 @@ def bt_compute(args):
 
 # trade tuple layout: 0 tf,1 coin,2 engine,3 side,4 ts,5 primary,6 EN,7 SL,8 TP1,9 TP2,10 TP3,11 alert_px,12 moved_R,
 #   ALERT model: 13 cls,14 stage,15 exit_ts,16 R,17 R_thirds,18 cost,19 R_script   |   EN model: 20..26 (same order)
-_BT_OFF = {"ALERT": 13, "EN": 20}
+_BT_OFF = {"EN": 14, "ALERT": 21, "OPEN": 28}
 
 
 def bt_stats(trs, model):
@@ -1799,7 +1820,7 @@ def _bt_row(label, st):
 
 
 def bt_report(trades, counters, ncoins):
-    lines = ["BACKTEST of the CURRENT bot (alerts at candle close, stale skipped, opposite signals blocked) | MEXC | %d coins | fee %.2f%% per side" % (ncoins, BT_FEE_PCT),
+    lines = ["BACKTEST 2-LAYER: Pine Mode (koi filter nahi, Entry EN) vs Bot Mode (Opposite Block + Dedupe + SKIP_STALE) | MEXC | %d coins | fee %.2f%% per side" % (ncoins, BT_FEE_PCT),
              "R = SL distance. avg/PF/DD are NET of fees. 'thirds' = 1/3 closed at each TP. 'script-order' = a bar touching stop and target counts the target first (optimistic).",
              "SL=stopped before TP1 | BE=TP1 then stopped at entry | TP2s=TP2 then stopped at TP1 | TP3 | FLIP=cancelled by an opposite signal.", ""]
     for tf in BT_TFS:
@@ -1811,11 +1832,13 @@ def bt_report(trades, counters, ncoins):
                                     datetime.fromtimestamp(max(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
         lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, still open %d%s" % (
             tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("open", 0), span))
-        for model, title in (("ALERT", "entry = price at the alert (candle close)"), ("EN", "entry = script EN (TradingView box)")):
-            lines.append(" %s: %s" % (model, title))
-            for e in range(3):
-                lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in trs if r[2] == e], model)))
-            lines.append(_bt_row("ALL msgs", bt_stats([r for r in trs if r[5]], model)))
+        for is_bot, mode_name in ((0, "PINE"), (1, "BOT")):
+            sub = [r for r in trs if r[13] == is_bot]
+        for model, title in (("EN", "entry = script EN (TradingView box)"), ("ALERT", "entry = price at the alert (candle close)"), ("OPEN", "entry = agli candle ka Open - YEHI X HAI")):
+            lines.append(" %s %s: %s" % (mode_name, model, title))
+        for e in range(3):
+            lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in sub if r[2] == e], model)))
+            lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
         lines.append(" Chase buckets (ALL msgs, ALERT entry): price already moved from EN when the alert was sent")
         prim = [r for r in trs if r[5]]
         for lo, hi, lab in ((-9e9, 0.0, "behind EN (<0R)"), (0.0, 0.25, "0 - 0.25R"), (0.25, 0.5, "0.25 - 0.5R"), (0.5, 1.0, "0.5 - 1R"), (1.0, 9e9, "above 1R")):
@@ -1827,8 +1850,8 @@ def bt_report(trades, counters, ncoins):
 
 def bt_write_csv(trades, path):
     import csv
-    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R"]
-    for m in ("ALERT", "EN"):
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "is_bot"]
+    for m in ("EN", "ALERT", "OPEN"):
         head += ["%s_class" % m, "%s_stage" % m, "%s_exit_utc" % m, "%s_R" % m, "%s_R_thirds" % m, "%s_fee_R" % m, "%s_R_script_order" % m]
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -1836,7 +1859,7 @@ def bt_write_csv(trades, path):
         for r in trades:
             row = list(r)
             row[2] = ENG_NAMES[r[2]]
-            for k in (4, 15, 22):
+            for k in (4, 16, 23, 30):
                 row[k] = datetime.fromtimestamp(r[k] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
             w.writerow(row)
 
