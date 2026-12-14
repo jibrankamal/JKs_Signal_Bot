@@ -15,8 +15,6 @@ on:
           - auto
           - study
           - backtest
-          - backtest2
-          - backtest3
 
 concurrency:
   group: jk-scan
