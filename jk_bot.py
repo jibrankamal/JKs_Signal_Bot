@@ -598,7 +598,7 @@ def mexc_get(path, params=None):
             if r.status_code == 429:
                 time.sleep(5 * (attempt + 1))
                 continue
-            if r.status_code in (403, 451):
+            if r.status_code in (400, 403, 404, 451):
                 break
             time.sleep(2)
     raise RuntimeError("MEXC API blocked from this network/server on all domains (HTTP 403/451)")
