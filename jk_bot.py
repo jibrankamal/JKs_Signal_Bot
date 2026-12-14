@@ -1754,7 +1754,7 @@ def bt_compute(args):
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
             open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
-        for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
+            for entry in (ep0, alert_px, open_px):                                                # ALERT model first, then EN model
                 st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
                 sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
                 if st is None or sc is None:
@@ -1833,16 +1833,16 @@ def bt_report(trades, counters, ncoins):
         lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, still open %d%s" % (
             tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("open", 0), span))
         for is_bot, mode_name in ((0, "PINE"), (1, "BOT")):
-            sub = [r for r in trs if r[13] == is_bot]
-        for model, title in (("EN", "entry = script EN (TradingView box)"), ("ALERT", "entry = price at the alert (candle close)"), ("OPEN", "entry = agli candle ka Open - YEHI X HAI")):
-            lines.append(" %s %s: %s" % (mode_name, model, title))
-        for e in range(3):
-            lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in sub if r[2] == e], model)))
-            lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
+            sub = [r for r in trs if r[12] == is_bot]
+            for model, title in (("EN", "entry = script EN (TradingView box)"), ("ALERT", "entry = price at the alert (candle close)"), ("OPEN", "entry = agli candle ka Open - YEHI X HAI")):
+                lines.append(" %s %s: %s" % (mode_name, model, title))
+                for e in range(3):
+                    lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in sub if r[2] == e], model)))
+                    lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
         lines.append(" Chase buckets (ALL msgs, ALERT entry): price already moved from EN when the alert was sent")
         prim = [r for r in trs if r[5]]
         for lo, hi, lab in ((-9e9, 0.0, "behind EN (<0R)"), (0.0, 0.25, "0 - 0.25R"), (0.25, 0.5, "0.25 - 0.5R"), (0.5, 1.0, "0.5 - 1R"), (1.0, 9e9, "above 1R")):
-            st = bt_stats([r for r in prim if lo <= r[12] < hi], "ALERT")
+            st = bt_stats([r for r in prim if lo <= r[13] < hi], "ALERT")
             lines.append("   %-16s %s" % (lab, ("n=%d | win %.0f%% | avg %+.2fR | PF %.2f" % (st["n"], st["win"], st["avg"], min(st["pf"], 99.0))) if st else "-"))
         lines.append("")
     return lines
@@ -1945,6 +1945,8 @@ def run_backtest():
     if chunk.strip():
         tg_send(chunk)
 
+  if __name__ == "__main__":
+    a = sys.argv[1:]
     if a and a[0] == "--test-telegram":
         m = "✅ Test message from JK Signal Bot"
         r1 = tg_only(m) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
