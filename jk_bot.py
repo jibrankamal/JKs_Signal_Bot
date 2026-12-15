@@ -565,7 +565,8 @@ _MLAST = [0.0]
 
 
 def mexc_get(path, params=None):
-    """MEXC futures public API (limit 20 requests / 2 s -> we stay near 7 / s). Returns the JSON dict or None."""
+    """MEXC futures public API. Try alternate public hosts before reporting a network block."""
+    blocked_status = None
     for base in MEXC_BASES:
         for attempt in range(3):
             with _MLOCK:
@@ -598,10 +599,15 @@ def mexc_get(path, params=None):
             if r.status_code == 429:
                 time.sleep(5 * (attempt + 1))
                 continue
-            if r.status_code in (400, 403, 404, 451):
+            if r.status_code in (403, 451):
+                blocked_status = r.status_code
+                break
+            if r.status_code in (400, 404):
                 break
             time.sleep(2)
-    raise RuntimeError("MEXC API blocked from this network/server on all domains (HTTP 403/451)")
+    if blocked_status:
+        raise RuntimeError("MEXC API blocked from this network/server (HTTP %d) on available public hosts" % blocked_status)
+    return None
 
 def mexc_crypto_check(x):
     base = str(x.get("baseCoin", "")).upper()
@@ -1125,6 +1131,12 @@ def scan(tf, state, wmap):
             try:
                 res = fu.result()
             except RuntimeError as err:
+                if FALLBACK_SOURCE and FALLBACK_SOURCE != DATA_SOURCE and FALLBACK_SOURCE in ("mexc", "weex", "binance"):
+                    print(err)
+                    tg_send("⚠️ %s\nBot ab %s ke data par chal raha hai (volume / prices thore alag ho sakte hain)." % (err, FALLBACK_SOURCE.upper()))
+                    DATA_SOURCE = FALLBACK_SOURCE
+                    HTF_CACHE.clear()
+                    return scan(tf, state, None)
                 notify_blocked(err)
                 return
             except Exception as err:
@@ -1319,10 +1331,16 @@ def list_symbols():
 # ------------------------------------------------------------
 STUDY_DAYS = int(os.environ.get("STUDY_DAYS", "14"))
 STUDY_COINS = int(os.environ.get("STUDY_COINS", "12"))
-STUDY_TFS = [x for x in os.environ.get("STUDY_TFS", "1h,4h").split(",") if x]
+STUDY_TFS = [x.strip().lower() for x in os.environ.get("STUDY_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
 STUDY_WINDOW = 420                     # bars fed to the engines at every step
 STUDY_SIM = 300                        # bars replayed for the trade state at every step
-STUDY_RULES = {"1h": [1, 2, 3, 4, 6], "4h": [1, 3, 6, 12, 24]}   # signal must survive this many consecutive 5-minute scans
+STUDY_RULES = {
+    "1h": [1, 2, 3, 4, 6],
+    "2h": [1, 2, 3, 6, 12],
+    "4h": [1, 3, 6, 12, 24],
+    "1d": [1, 3, 6, 12, 24],
+    "1w": [1, 3, 6, 12, 24],
+}   # consecutive 5-minute scans required for a signal to remain valid
 
 
 def mexc_rows(d):
@@ -1468,6 +1486,9 @@ def study_report(recs, ncoins):
 
 
 def run_study():
+    invalid = [tf for tf in STUDY_TFS if tf not in TF_MIN]
+    if invalid:
+        raise SystemExit("Unsupported STUDY_TFS: %s" % ", ".join(invalid))
     if DATA_SOURCE != "mexc":
         print("ERROR: the study needs DATA_SOURCE=mexc")
         sys.exit(1)
@@ -1540,7 +1561,7 @@ def run_study():
 #   EN    = you enter at the script's EN (the previous close = what the TradingView box shows)
 # Trade management = the script's own: SL -> entry after TP1, SL -> TP1 after TP2, exit at TP3.
 # ------------------------------------------------------------
-BT_TFS = [x for x in os.environ.get("BT_TFS", "1h,4h,1d,1w").split(",") if x]
+BT_TFS = [x.strip().lower() for x in os.environ.get("BT_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
 BT_CAPS = {"15m": 90, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
@@ -1576,7 +1597,17 @@ def fetch_hist(sym, tf, days, now_ts):
                 pass
         a = b
     now_ms = int(now_ts * 1000)
-    return [rows[k] for k in sorted(rows) if k + tf_s * 1000 <= now_ms]
+    closed = [rows[k] for k in sorted(rows) if k + tf_s * 1000 <= now_ms]
+    # Some MEXC gateways intermittently return an empty/short range response.
+    # Recover recent candles through the regular kline path rather than silently reporting 0 signals.
+    if len(closed) < BT_MIN_BARS:
+        recent = fetch_klines(sym, tf, 1000)
+        if recent:
+            for row in recent:
+                if row[0] + tf_s * 1000 <= now_ms:
+                    rows[row[0]] = row
+            closed = [rows[k] for k in sorted(rows) if k + tf_s * 1000 <= now_ms]
+    return closed
 
 
 def simulate_bt(D, tfmin, tf=None):
@@ -1729,25 +1760,32 @@ def bt_compute(args):
         if not alertable:
             continue
         cnt["raw"] += len(alertable)
-        if BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1:
+        opposite_conflict = BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1
+        if opposite_conflict:
+            # Match scan_symbol(): if LONG and SHORT fire on the same coin/timeframe/candle,
+            # the live bot sends neither side. Keep the raw events only in Pine Mode.
             cnt["conflict"] += 1
         kept, seen = [], set()
+        if not opposite_conflict:
+            for e in alertable:
+                if SKIP_STALE and (e[9] or not e[10]):
+                    cnt["stale"] += 1
+                    continue
+                key = (e[1], e[3])
+                if key in seen:
+                    continue
+                seen.add(key)
+                kept.append(e)
+        first_pine_side = {}
         for e in alertable:
-            if SKIP_STALE and (e[9] or not e[10]):
-                cnt["stale"] += 1
-                continue
-            key = (e[1], e[3])
-            if key in seen:
-                continue
-            seen.add(key)
-            kept.append(e)
-        first_of_side = {}
+            first_pine_side.setdefault(e[3], e)
+        first_bot_side = {}
         for e in kept:
-            first_of_side.setdefault(e[3], e)
+            first_bot_side.setdefault(e[3], e)
         for e in alertable:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_of_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
+            row = [tf, name, e[1], side, t[i], 1 if first_pine_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
             risk0 = abs(ep0 - sl0)
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
@@ -1770,7 +1808,7 @@ def bt_compute(args):
         for e in kept:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
+            row = [tf, name, e[1], side, t[i], 1 if first_bot_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
             risk0 = abs(ep0 - sl0)
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
@@ -1840,7 +1878,7 @@ def _bt_row(label, st):
                 st["avg"], st["avg_t"], st["avg_script"], min(st["pf"], 99.0), st["dd"], st["streak"]))
 
 
-def bt_report(trades, counters, ncoins):
+def bt_report(trades, counters, ncoins, fetch_summary=None):
     lines = ["BACKTEST 2-LAYER: Pine Mode (koi filter nahi, Entry EN) vs Bot Mode (Opposite Block + Dedupe + SKIP_STALE) | MEXC | %d coins | fee %.2f%% per side" % (ncoins, BT_FEE_PCT),
              "R = SL distance. avg/PF/DD are NET of fees. 'thirds' = 1/3 closed at each TP. 'script-order' = a bar touching stop and target counts the target first (optimistic).",
              "SL=stopped before TP1 | BE=TP1 then stopped at entry | TP2s=TP2 then stopped at TP1 | TP3 | FLIP=cancelled by an opposite signal.", ""]
@@ -1853,13 +1891,17 @@ def bt_report(trades, counters, ncoins):
                                     datetime.fromtimestamp(max(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
         lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, still open %d%s" % (
             tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("open", 0), span))
+        if fetch_summary and tf in fetch_summary:
+            fs = fetch_summary[tf]
+            lines.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
+                         (fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
         for is_bot, mode_name in ((0, "PINE"), (1, "BOT")):
             sub = [r for r in trs if r[12] == is_bot]
-            for model, title in (("EN", "entry = script EN (TradingView box)"), ("ALERT", "entry = price at the alert (candle close)"), ("OPEN", "entry = agli candle ka Open - YEHI X HAI")):
+            for model, title in (("EN", "entry = script EN (TradingView box)"), ("ALERT", "entry = price at the alert (candle close)"), ("OPEN", "entry = next candle open")):
                 lines.append(" %s %s: %s" % (mode_name, model, title))
                 for e in range(3):
                     lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in sub if r[2] == e], model)))
-                    lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
+                lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
         lines.append(" Chase buckets (ALL msgs, ALERT entry): price already moved from EN when the alert was sent")
         prim = [r for r in trs if r[5]]
         for lo, hi, lab in ((-9e9, 0.0, "behind EN (<0R)"), (0.0, 0.25, "0 - 0.25R"), (0.25, 0.5, "0.25 - 0.5R"), (0.5, 1.0, "0.5 - 1R"), (1.0, 9e9, "above 1R")):
@@ -1886,6 +1928,9 @@ def bt_write_csv(trades, path):
 
 
 def run_backtest():
+    invalid = [tf for tf in BT_TFS if tf not in BT_CAPS]
+    if invalid:
+        raise SystemExit("Unsupported BT_TFS: %s" % ", ".join(invalid))
     if DATA_SOURCE != "mexc":
         print("ERROR: the backtest needs DATA_SOURCE=mexc")
         sys.exit(1)
@@ -1909,6 +1954,7 @@ def run_backtest():
     from concurrent.futures import ProcessPoolExecutor
     trades, counters = [], {}
     pending = []
+    fetch_summary = {tf: {"jobs": 0, "bars": 0, "short": 0} for tf in BT_TFS}
     t0 = time.time()
 
     def harvest(block):
@@ -1933,8 +1979,11 @@ def run_backtest():
                 continue
             for tf in BT_TFS:
                 rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                fetch_summary[tf]["bars"] += len(rows)
                 if len(rows) < BT_MIN_BARS:
+                    fetch_summary[tf]["short"] += 1
                     continue
+                fetch_summary[tf]["jobs"] += 1
                 fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf))
                 fu_tf[fu] = tf
                 pending.append(fu)
@@ -1947,7 +1996,11 @@ def run_backtest():
         for k, v in cn.items():
             agg[k] = agg.get(k, 0) + v
     print("backtest finished in %d s | %d alert signals" % (time.time() - t0, len(trades)))
-    lines = bt_report(trades, counters, len(coins))
+    for tf in BT_TFS:
+        fs = fetch_summary[tf]
+        print("  %s data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
+              (tf_label(tf), fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
+    lines = bt_report(trades, counters, len(coins), fetch_summary)
     text = "\n".join(lines)
     print("\n" + text)
     try:
