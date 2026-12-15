@@ -373,6 +373,9 @@ class Trd:
 
 
 def open_trade(t, is_short, ep0, atr0, bi, mult, mn, mx, fixed_pct=None):
+    # Bad/zero-price candles must never reach percentage/ATR calculations.
+    if not math.isfinite(ep0) or ep0 <= 0:
+        return
     if fixed_pct is not None:
         sl_pct = fixed_pct
     else:
@@ -1752,7 +1755,7 @@ def bt_compute(args):
     by_bar = {}
     for ev in events:
         by_bar.setdefault(ev[0], []).append(ev)
-    cnt = {"raw": 0, "stale": 0, "conflict": 0, "sent": 0, "open": 0}
+    cnt = {"raw": 0, "stale": 0, "conflict": 0, "sent": 0, "open": 0, "invalid_risk": 0}
     out = []
     c, t = D["c"], D["t"]
     for i in sorted(by_bar):
@@ -1785,8 +1788,12 @@ def bt_compute(args):
         for e in alertable:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_pine_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
             risk0 = abs(ep0 - sl0)
+            if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
+                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
+                cnt["invalid_risk"] += 1
+                continue
+            row = [tf, name, e[1], side, t[i], 1 if first_pine_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
             open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
@@ -1808,8 +1815,12 @@ def bt_compute(args):
         for e in kept:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_bot_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
             risk0 = abs(ep0 - sl0)
+            if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
+                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
+                cnt["invalid_risk"] += 1
+                continue
+            row = [tf, name, e[1], side, t[i], 1 if first_bot_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
             open_px = D["o"][i+1] if i+1 < len(D["o"]) else alert_px
@@ -1889,8 +1900,8 @@ def bt_report(trades, counters, ncoins, fetch_summary=None):
         if trs:
             span = " | %s to %s" % (datetime.fromtimestamp(min(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
                                     datetime.fromtimestamp(max(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
-        lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, still open %d%s" % (
-            tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("open", 0), span))
+        lines.append("📈 %s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, invalid-risk %d, still open %d%s" % (
+            tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0), cn.get("invalid_risk", 0), cn.get("open", 0), span))
         if fetch_summary and tf in fetch_summary:
             fs = fetch_summary[tf]
             lines.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
@@ -1964,7 +1975,8 @@ def run_backtest():
                 try:
                     tr, cn = fu.result()
                 except Exception as err:
-                    print("worker error:", err)
+                    info = fu_info.get(fu, ("?", fu_tf.get(fu, "?")))
+                    print("worker error (%s %s): %s" % (info[0], info[1], err))
                     continue
                 trades.extend(tr)
                 tfk = tr[0][0] if tr else None
@@ -1972,6 +1984,7 @@ def run_backtest():
 
     return_counts = []
     fu_tf = {}
+    fu_info = {}
     with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
         for idx, sym in enumerate(coins):
             htf = fetch_hist(sym, "4h", htf_days, now_ts)
@@ -1986,6 +1999,7 @@ def run_backtest():
                 fetch_summary[tf]["jobs"] += 1
                 fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf))
                 fu_tf[fu] = tf
+                fu_info[fu] = (sym, tf)
                 pending.append(fu)
             if idx % 10 == 9:
                 print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
