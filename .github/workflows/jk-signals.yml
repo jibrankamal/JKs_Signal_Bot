@@ -80,7 +80,7 @@ jobs:
           DATA_SOURCE: mexc
           STUDY_DAYS: '14'
           STUDY_COINS: '12'
-          STUDY_TFS: '1h,4h'
+          STUDY_TFS: '1h,2h,4h,1d,1w'
 
       - name: Backtest of the current bot (full history, sends the report to Telegram, files saved as artifact)
         if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest'
@@ -90,7 +90,7 @@ jobs:
           CHAT_ID: ${{ secrets.CHAT_ID }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           DATA_SOURCE: mexc
-          BT_TFS: '1h,4h,1d,1w'
+          BT_TFS: '1h,2h,4h,1d,1w'
           BT_COINS: '0'
           BT_FEE_PCT: '0.06'
           BT_OUT_DIR: '.'
