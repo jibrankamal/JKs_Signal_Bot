@@ -56,7 +56,7 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
 
       - name: Scan all MEXC crypto perpetual futures
-        if: github.event.inputs.mode != 'study' && github.event.inputs.mode != 'backtest' && github.event.inputs.mode != 'backtest2' && github.event.inputs.mode != 'backtest3'
+        if: github.event.inputs.mode != 'study' && github.event.inputs.mode != 'backtest'
         run: python jk_bot.py --once
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -103,56 +103,6 @@ jobs:
           path: |
             bt_report.txt
             bt_trades.csv
-          retention-days: 14
-
-      - name: Backtest v2 (WEEX limit-order fees, filters, 1% risk account simulation)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest2'
-        run: python jk_bot.py --backtest2
-        env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          DATA_SOURCE: mexc
-          BT_TFS: '1h,2h,4h,1d,1w'
-          BT_COINS: '0'
-          BT_MAKER_PCT: '0.02'
-          BT_TAKER_PCT: '0.08'
-          BT_RISK_PCT: '1.0'
-          BT_MAX_OPEN: '5'
-          BT_OUT_DIR: '.'
-
-      - name: Save backtest v2 files (download from the run page, Artifacts)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest2'
-        uses: actions/upload-artifact@v4
-        with:
-          name: backtest2-results
-          path: |
-            bt2_report.txt
-            bt2_trades.csv
-          retention-days: 14
-
-      - name: Backtest v3 - SIGNAL QUALITY (TP1 before SL, reach TP2 / TP3, flips, opposite signals)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest3'
-        run: python jk_bot.py --backtest3
-        env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          CHAT_ID: ${{ secrets.CHAT_ID }}
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-          DATA_SOURCE: mexc
-          BT_TFS: '1h,2h,4h,1d,1w'
-          BT_COINS: '0'
-          BT_MAKER_PCT: '0.02'
-          BT_TAKER_PCT: '0.08'
-          BT_OUT_DIR: '.'
-
-      - name: Save backtest v3 files (download from the run page, Artifacts)
-        if: github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'backtest3'
-        uses: actions/upload-artifact@v4
-        with:
-          name: backtest3-results
-          path: |
-            bt3_report.txt
-            bt3_signals.csv
           retention-days: 14
 
       - name: Save memory
