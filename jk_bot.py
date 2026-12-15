@@ -50,7 +50,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "mexc").lower()
 # If the main source is blocked on the server (HTTP 403/451) the bot switches to this one and tells you on Telegram.
 FALLBACK_SOURCE = os.environ.get("FALLBACK_SOURCE", "weex").lower()
-TIMEFRAMES = ["1h", "2h", "4h", "1d", "1w"]   # supported: 1h 2h 4h 1d 1w
+TIMEFRAMES = ["1h", "4h", "1d", "1w"]   # supported: 15m 30m 1h 4h 1d 1w
 ONLY_WEEX = False              # True = only coins that are also listed on WEEX Futures (you trade on WEEX)
 MIN_24H_VOLUME_USDT = 1_000_000  # skip illiquid coins (24h turnover in USDT). 0 = no filter
 ONLY_CRYPTO = True             # True = crypto perpetuals only (no stock / forex / gold / metal / index contracts)
@@ -737,29 +737,6 @@ def to_api_symbol(name):
     if DATA_SOURCE == "mexc":
         return name[:-4] + "_USDT" if name.endswith("USDT") else name
     return name
-
-def fetch_klines(sym, interval, limit):
-    # MEXC ke paas 2h nahi hai, isliye 1h se 2h banao
-    if interval == "2h" and DATA_SOURCE == "mexc":
-        h1 = fetch_klines(sym, "1h", limit * 2 + 2)
-        if not h1:
-            return None
-        out = []
-        # 1h candles ko 2-2 mila kar 2h banao
-        # sirf wo pair lo jo 2h boundary par shuru hota hai (even hour)
-        for i in range(len(h1) - 1):
-            t = h1[i][0]
-            # 2h boundary = timestamp 2 ghante se divide ho
-            if (t // (2 * 3600 * 1000)) * (2 * 3600 * 1000) != t:
-                continue
-            o = h1[i][1]
-            h = max(h1[i][2], h1[i+1][2])
-            l = min(h1[i][3], h1[i+1][3])
-            c = h1[i+1][4]
-            v = h1[i][5] + h1[i+1][5]
-            q = h1[i][6] + h1[i+1][6]
-            out.append([t, o, h, l, c, v, q])
-        return out or None
 
 
 def fetch_klines(sym, interval, limit):
@@ -1547,7 +1524,7 @@ OLD_RESULTS = {"1h_ALL": -0.04, "1h_MOM_ALERT": -0.05, "1h_MOM_EN": 0.05, "4h_AL
 BT_TFS = [x for x in os.environ.get("BT_TFS", "1h,4h,1d,1w").split(",") if x]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
-BT_CAPS = {"15m": 90, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
+BT_CAPS = {"15m": 90, "1h": 365, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
 BT_MIN_BARS = 100                                                # same minimum as the live bot
 BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
 
