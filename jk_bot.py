@@ -50,7 +50,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "mexc").lower()
 # If the main source is blocked on the server (HTTP 403/451) the bot switches to this one and tells you on Telegram.
 FALLBACK_SOURCE = os.environ.get("FALLBACK_SOURCE", "weex").lower()
-TIMEFRAMES = ["1h", "4h", "1d", "1w"]   # supported: 15m 30m 1h 4h 1d 1w
+TIMEFRAMES = ["1h", "2h", "4h", "1d", "1w"]   # supported: 1h 2h 4h 1d 1w
 ONLY_WEEX = False              # True = only coins that are also listed on WEEX Futures (you trade on WEEX)
 MIN_24H_VOLUME_USDT = 1_000_000  # skip illiquid coins (24h turnover in USDT). 0 = no filter
 ONLY_CRYPTO = True             # True = crypto perpetuals only (no stock / forex / gold / metal / index contracts)
@@ -738,9 +738,32 @@ def to_api_symbol(name):
         return name[:-4] + "_USDT" if name.endswith("USDT") else name
     return name
 
+def _aggregate_1h_to_2h(h1):
+    if not h1:
+        return None
+    out = []
+    # 1h candles ko 2-2 mila kar 2h banao (even-hour UTC boundary par start)
+    for i in range(len(h1) - 1):
+        t = h1[i][0]
+        if (t // (2 * 3600 * 1000)) * (2 * 3600 * 1000) != t:
+            continue
+        if h1[i + 1][0] - t != 3600 * 1000:
+            continue
+        o = h1[i][1]
+        h = max(h1[i][2], h1[i + 1][2])
+        l = min(h1[i][3], h1[i + 1][3])
+        c = h1[i + 1][4]
+        v = h1[i][5] + h1[i + 1][5]
+        q = h1[i][6] + h1[i + 1][6]
+        out.append([t, o, h, l, c, v, q])
+    return out or None
+
 
 def fetch_klines(sym, interval, limit):
     """-> ascending list of [open_ms, o, h, l, c, volume, quote_volume] (floats) or None"""
+    if interval == "2h" and DATA_SOURCE == "mexc":
+        h1 = fetch_klines(sym, "1h", limit * 2 + 2)
+        return _aggregate_1h_to_2h(h1)
     if DATA_SOURCE == "mexc":
         mi = MEXC_INT.get(interval)
         if not mi:
@@ -1189,7 +1212,7 @@ def run_forever(once=False):
         print("ERROR: TELEGRAM_TOKEN / CHAT_ID are empty. Check the GitHub Secrets names (exact spelling).")
         sys.exit(1)
     for tf in TIMEFRAMES:
-        if tf not in TF_MIN or (DATA_SOURCE == "mexc" and tf not in MEXC_INT):
+        if tf not in TF_MIN or (DATA_SOURCE == "mexc" and tf not in MEXC_INT and tf != "2h"):
             print("ERROR: timeframe %s is not supported" % tf)
             sys.exit(1)
     state = load_state()
@@ -1510,10 +1533,6 @@ def run_study():
 
 
 # ------------------------------------------------------------
-# OLD_RESULTS - purane v2/v3 se, compare ke liye - code delete ho gaya, numbers reh gaye
-# OLD: 1h ALL msgs avg -0.04R | Momentum Alert -0.05R | Momentum EN +0.05R
-# OLD: 4h ALL msgs avg +0.01R | Momentum Alert -0.06R
-OLD_RESULTS = {"1h_ALL": -0.04, "1h_MOM_ALERT": -0.05, "1h_MOM_EN": 0.05, "4h_ALL": 0.01}
 # BACKTEST (research only). Replays the history with the LIVE engines and the LIVE alert filters, exactly as the bot works today
 # (alert after the candle closes, stale skip, opposite-signal block), and follows every signal to its end.
 # Two entry models are reported side by side:
@@ -1524,7 +1543,7 @@ OLD_RESULTS = {"1h_ALL": -0.04, "1h_MOM_ALERT": -0.05, "1h_MOM_EN": 0.05, "4h_AL
 BT_TFS = [x for x in os.environ.get("BT_TFS", "1h,4h,1d,1w").split(",") if x]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
-BT_CAPS = {"15m": 90, "1h": 365, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
+BT_CAPS = {"15m": 90, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
 BT_MIN_BARS = 100                                                # same minimum as the live bot
 BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
 
@@ -1538,6 +1557,8 @@ def build_htf_full(klines):
 
 
 def fetch_hist(sym, tf, days, now_ts):
+    if tf == "2h":
+        return _aggregate_1h_to_2h(fetch_hist(sym, "1h", days, now_ts)) or []
     tf_s = TF_MIN[tf] * 60
     mi = MEXC_INT[tf]
     end = int(now_ts)
@@ -1726,7 +1747,7 @@ def bt_compute(args):
         for e in alertable:
             side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
             alert_px = c[i]
-            row = [tf, name, e[1], side, t[i], 1 if first_of_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
+            row = [tf, name, e[1], side, t[i], 1 if first_of_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
             risk0 = abs(ep0 - sl0)
             row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))          # moved_R at alert time
             ok = True
@@ -1970,5 +1991,3 @@ if __name__ == "__main__":
     else:
         start_health_server()
         run_forever()
-
-       
