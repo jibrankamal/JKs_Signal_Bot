@@ -122,7 +122,7 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.
 
 NAN = float("nan")
 TF_MIN = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080}
-MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "2h": "Hour2", "4h": "Hour4", "8h": "Hour8", "1d": "Day1", "1w": "Week1"}
+MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "4h": "Hour4", "8h": "Hour8", "1d": "Day1", "1w": "Week1"}
 ENG_NAMES = ["Sniper", "Elite", "Momentum"]
 ENG_ALERT = [ALERT_SNIPER, ALERT_ELITE, ALERT_MOMENTUM]
 PKT = timezone(timedelta(hours=5))
@@ -737,6 +737,29 @@ def to_api_symbol(name):
     if DATA_SOURCE == "mexc":
         return name[:-4] + "_USDT" if name.endswith("USDT") else name
     return name
+
+def fetch_klines(sym, interval, limit):
+    # MEXC ke paas 2h nahi hai, isliye 1h se 2h banao
+    if interval == "2h" and DATA_SOURCE == "mexc":
+        h1 = fetch_klines(sym, "1h", limit * 2 + 2)
+        if not h1:
+            return None
+        out = []
+        # 1h candles ko 2-2 mila kar 2h banao
+        # sirf wo pair lo jo 2h boundary par shuru hota hai (even hour)
+        for i in range(len(h1) - 1):
+            t = h1[i][0]
+            # 2h boundary = timestamp 2 ghante se divide ho
+            if (t // (2 * 3600 * 1000)) * (2 * 3600 * 1000) != t:
+                continue
+            o = h1[i][1]
+            h = max(h1[i][2], h1[i+1][2])
+            l = min(h1[i][3], h1[i+1][3])
+            c = h1[i+1][4]
+            v = h1[i][5] + h1[i+1][5]
+            q = h1[i][6] + h1[i+1][6]
+            out.append([t, o, h, l, c, v, q])
+        return out or None
 
 
 def fetch_klines(sym, interval, limit):
