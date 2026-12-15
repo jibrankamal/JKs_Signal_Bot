@@ -50,7 +50,7 @@ NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "")
 DATA_SOURCE = os.environ.get("DATA_SOURCE", "mexc").lower()
 # If the main source is blocked on the server (HTTP 403/451) the bot switches to this one and tells you on Telegram.
 FALLBACK_SOURCE = os.environ.get("FALLBACK_SOURCE", "weex").lower()
-TIMEFRAMES = ["1h", "4h", "1d", "1w"]   # supported: 15m 30m 1h 4h 1d 1w
+TIMEFRAMES = ["1h", "2h", "4h", "1d", "1w"]   # supported: 1h 2h 4h 1d 1w
 ONLY_WEEX = False              # True = only coins that are also listed on WEEX Futures (you trade on WEEX)
 MIN_24H_VOLUME_USDT = 1_000_000  # skip illiquid coins (24h turnover in USDT). 0 = no filter
 ONLY_CRYPTO = True             # True = crypto perpetuals only (no stock / forex / gold / metal / index contracts)
@@ -122,7 +122,7 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.
 
 NAN = float("nan")
 TF_MIN = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080}
-MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "4h": "Hour4", "8h": "Hour8", "1d": "Day1", "1w": "Week1"}
+MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "2h": "Hour2", "4h": "Hour4", "8h": "Hour8", "1d": "Day1", "1w": "Week1"}
 ENG_NAMES = ["Sniper", "Elite", "Momentum"]
 ENG_ALERT = [ALERT_SNIPER, ALERT_ELITE, ALERT_MOMENTUM]
 PKT = timezone(timedelta(hours=5))
@@ -1524,7 +1524,7 @@ OLD_RESULTS = {"1h_ALL": -0.04, "1h_MOM_ALERT": -0.05, "1h_MOM_EN": 0.05, "4h_AL
 BT_TFS = [x for x in os.environ.get("BT_TFS", "1h,4h,1d,1w").split(",") if x]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))                 # 0 = every liquid crypto coin
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))        # per side, % of price (taker)
-BT_CAPS = {"15m": 90, "1h": 365, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
+BT_CAPS = {"15m": 90, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}   # max days of history per timeframe
 BT_MIN_BARS = 100                                                # same minimum as the live bot
 BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
 
