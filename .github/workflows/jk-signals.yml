@@ -93,6 +93,7 @@ jobs:
           BT_TFS: '1h,2h,4h,1d,1w'
           BT_COINS: '0'
           BT_FEE_PCT: '0.06'
+          BT_LTF_CONFIRM: '0'
           BT_OUT_DIR: '.'
 
       - name: Save backtest files (download from the run page, Artifacts)
