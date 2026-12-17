@@ -118,7 +118,6 @@ ONCE_WINDOW = int(os.environ.get("ONCE_WINDOW", "1800"))   # --once: only scan c
 FORCE_RESCAN = os.environ.get("FORCE_RESCAN", "0") == "1"      # manual test run: ignore "already sent / already scanned" memory
 SCAN_SUMMARY = os.environ.get("SCAN_SUMMARY", "0") == "1"  # send "scan finished" message even when 0 signals
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.json")
-HIST_PREFIX = "hist|"
 # ============================================================
 
 NAN = float("nan")
@@ -979,65 +978,29 @@ def tg_only(text):
     return False
 
 
-def _hist_key(sym, tf):
-    return "%s%s|%s" % (HIST_PREFIX, sym, tf)
-
-
-def _valid_hist_entry(entry):
-    return (
-        isinstance(entry, dict)
-        and entry.get("side") in ("LONG", "SHORT")
-        and entry.get("engine") in ENG_NAMES
-        and isinstance(entry.get("bar_t"), (int, float))
-    )
-
-
-def get_prev_signal(state, sym, tf, current_bar_t=None):
-    """Return the most recent recorded signal entry for (sym, tf) before current_bar_t (or latest if None)."""
-    entry = state.get(_hist_key(sym, tf))
-    if not _valid_hist_entry(entry):
+def find_prev_signal(events, last_i):
+    """STATELESS previous signal: latest alert-worthy event on an EARLIER candle than last_i (any side).
+    Uses the full simulated history, so no memory file is needed."""
+    best = None
+    for e in events:
+        if e[0] >= last_i or not ENG_ALERT[e[1]] or (e[2] == 4 and not ALERT_SLOT_C):
+            continue
+        if best is None or e[0] > best[0]:        # latest candle wins; on a tie the first (main slot) event stays
+            best = e
+    if best is None:
         return None
-    if current_bar_t is not None and entry["bar_t"] == current_bar_t:
-        prev = entry.get("prev")
-        return prev if _valid_hist_entry(prev) else None
-    return entry
+    return {"side": best[3], "engine": ENG_NAMES[best[1]]}
 
 
 def format_prev_signal(prev_entry):
-    if not _valid_hist_entry(prev_entry):
+    if not isinstance(prev_entry, dict) or prev_entry.get("side") not in ("LONG", "SHORT") or not prev_entry.get("engine"):
         return "None"
     side_label = "Long" if prev_entry["side"] == "LONG" else "Short"
     return "%s (%s)" % (side_label, prev_entry["engine"])
 
 
-def record_signal_history(state, sym, tf, side, engine, bar_t):
-    """Store the latest signal for (sym, tf) in state while preserving its immediate predecessor."""
-    if side not in ("LONG", "SHORT") or engine not in ENG_NAMES or not isinstance(bar_t, (int, float)):
-        return
-    hkey = _hist_key(sym, tf)
-    cur = state.get(hkey)
-    if _valid_hist_entry(cur) and cur["bar_t"] == bar_t:
-        return
-    new_entry = {
-        "symbol": sym,
-        "tf": tf,
-        "side": side,
-        "engine": engine,
-        "bar_t": bar_t,
-    }
-    if _valid_hist_entry(cur):
-        new_entry["prev"] = {
-            "symbol": cur.get("symbol", sym),
-            "tf": cur.get("tf", tf),
-            "side": cur["side"],
-            "engine": cur["engine"],
-            "bar_t": cur["bar_t"],
-        }
-    state[hkey] = new_entry
-
-
 def load_state():
-    """Memory of what was already sent / scanned (deduplication) plus persistent previous-signal history."""
+    """Memory of what was already sent / scanned (deduplication)."""
     try:
         with open(STATE_FILE, "r") as f:
             st = json.load(f)
@@ -1048,10 +1011,7 @@ def load_state():
     cutoff = (time.time() - 10 * 86400) * 1000
     out = {}
     for k, v in st.items():
-        if isinstance(k, str) and k.startswith(HIST_PREFIX):
-            if _valid_hist_entry(v):
-                out[k] = v
-        elif isinstance(v, (int, float)) and v >= cutoff:
+        if isinstance(v, (int, float)) and v >= cutoff:
             out[k] = v
     return out
 
@@ -1157,10 +1117,11 @@ def scan_symbol(sym, tf, now_ts):
         if len(sides) > 1:                          # LONG and SHORT on the same candle = same entry price: no trade
             CONFLICT[0] += 1
             return None
+    prev = find_prev_signal(ev, last_i)             # must run BEFORE dedupe_last_bar (that keeps only the last candle)
     ev = dedupe_last_bar(ev, last_i)
     if not ev:
         return None
-    return sym, D["t"][-1], ev, D["c"][-1]
+    return sym, D["t"][-1], ev, D["c"][-1], prev
 
 
 _LAST_BLOCK_MSG = [0.0]
@@ -1238,7 +1199,7 @@ def scan(tf, state, wmap):
         notify_problem("0 of %d coins returned candles (%s). Last error: %s" % (len(syms), DATA_SOURCE, LAST_ERR[0] or "none"))
         return
     msgs = []
-    for sym, bar_t, evs, last_close in found:
+    for sym, bar_t, evs, last_close, prev_sig in found:
         info = syms[sym]
         wm = weex_match(info["base"], wmap) if wmap else None
         for side in ("LONG", "SHORT"):
@@ -1248,7 +1209,6 @@ def scan(tf, state, wmap):
             key = "%s|%s|%s" % (sym, tf, side)
             if not FORCE_RESCAN and state.get(key) == bar_t:
                 continue                                   # already sent for this candle
-            prev_sig = get_prev_signal(state, sym, tf, bar_t)
             engine_name = ENG_NAMES[se[0][1]]
             msgs.append((key, sym, side, engine_name, bar_t, build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close, prev_sig)))
     stats = ("contracts %d | non-crypto skipped %d + stock-like %d | candles loaded %d | fresh %d | "
@@ -1264,14 +1224,12 @@ def scan(tf, state, wmap):
     for key, sym, side, engine_name, bar_t, m in send:
         if tg_send(m):
             state[key] = bar_t                             # remember only what was really delivered
-            record_signal_history(state, sym, tf, side, engine_name, bar_t)
         time.sleep(1.1)
     if MAX_SIGNALS > 0 and len(msgs) > MAX_SIGNALS:
         rest = msgs[MAX_SIGNALS:]
         if tg_send("➕ %d more signals (%s):\n%s" % (len(rest), tf_label(tf), "\n".join(m.split("\n")[0] for _, _, _, _, _, m in rest[:60]))):
             for key, sym, side, engine_name, bar_t, _ in rest:
                 state[key] = bar_t
-                record_signal_history(state, sym, tf, side, engine_name, bar_t)
     save_state(state)
 
 
