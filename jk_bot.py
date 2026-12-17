@@ -115,6 +115,7 @@ WEEX_BASE = "https://api-contract.weex.com"
 MEXC_BASES = ["https://contract.mexc.com", "https://api.mexc.com", "https://futures.mexc.com"]
 MEXC_REAL = os.environ.get("MEXC_REAL", "0") == "1"   # 1 = use MEXC realOpen/realHigh/... instead of the normal candle fields
 ONCE_WINDOW = int(os.environ.get("ONCE_WINDOW", "1800"))   # --once: only scan candles that closed within this many seconds
+ENTRY_FIX = os.environ.get("ENTRY_FIX", "0") == "1"   # 1 = live scan anchors entry/ATR/SL/TP on the signal candle close (backtest compares both models)
 FORCE_RESCAN = os.environ.get("FORCE_RESCAN", "0") == "1"      # manual test run: ignore "already sent / already scanned" memory
 SCAN_SUMMARY = os.environ.get("SCAN_SUMMARY", "0") == "1"  # send "scan finished" message even when 0 signals
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.json")
@@ -419,8 +420,10 @@ def runners_for(tf):
     return rs
 
 
-def simulate(D, tfmin, tf=None, sim_bars=3000):
+def simulate(D, tfmin, tf=None, sim_bars=3000, entry_fix=None):
     """Returns events: (bar_index, engine, runner, 'LONG'/'SHORT', ep, sl, t1, t2, t3, tp_already_hit, still_active, fixed_sl_pct)"""
+    if entry_fix is None:
+        entry_fix = ENTRY_FIX
     n = len(D["c"])
     engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin)
     atr = atr_rma(D["h"], D["l"], D["c"], ATR_LEN)
@@ -431,7 +434,7 @@ def simulate(D, tfmin, tf=None, sim_bars=3000):
     trades = {(e, r, s): Trd() for e in range(3) for r, _ in runners for s in (0, 1)}
     events = []
     for i in range(start, n):
-        ep0, atr0 = c[i - 1], atr[i - 1]
+        ep0, atr0 = (c[i], atr[i]) if entry_fix else (c[i - 1], atr[i - 1])
         for e in range(3):
             if not ENGINE_ON[e]:
                 continue
@@ -466,12 +469,14 @@ def simulate(D, tfmin, tf=None, sim_bars=3000):
                 if not B.act and sT and (not A.act or not USE_GATE[e] or iBear):
                     open_trade(B, True, ep0, atr0, i, mult, mn, mx, fixed)
                     opS = True
-                track(A, False, h[i], l[i])
-                track(B, True, h[i], l[i])
+                if not (entry_fix and opL):      # fixed entry = signal candle close: that candle can never hit TP/SL
+                    track(A, False, h[i], l[i])
+                if not (entry_fix and opS):
+                    track(B, True, h[i], l[i])
                 if opL:
                     events.append((i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3, A.hit1 or A.hit2, A.act, fixed))
                 if opS:
-                    events.append((i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, A.hit1 or A.hit2, B.act, fixed))
+                    events.append((i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed))
     return events
 
 
@@ -1381,6 +1386,7 @@ def list_symbols():
 #   3) Close-confirmed vs Next-candle survival vs Combo comparison
 #   4) HTF + LTF price/candle momentum confirmation (1h=15m+5m, 2h=1h+30m, 4h=2h+1h, 1d=12h+4h, 1w=3d+1d)
 # ------------------------------------------------------------
+STUDY_ENTRY_FIX = os.environ.get("STUDY_ENTRY_FIX", "1") == "1"   # study: entry = price at alert time (fixed) instead of previous close
 STUDY_DAYS = int(os.environ.get("STUDY_DAYS", "14"))
 STUDY_COINS = int(os.environ.get("STUDY_COINS", "12"))
 STUDY_TFS = [x.strip().lower() for x in os.environ.get("STUDY_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
@@ -1580,7 +1586,7 @@ def study_compute(args):
             lE, lV, lA, lB, lBr = align_htf([t_open], (j + 1) * 300000, H)
             hE[-1], hV[-1], hA[-1], hB[-1], hBr[-1] = lE[0], lV[0], lA[0], lB[0], lBr[0]
             D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = hE, hV, hA, hB, hBr
-            ev = simulate(D, tfmin, tf, STUDY_SIM)
+            ev = simulate(D, tfmin, tf, STUDY_SIM, STUDY_ENTRY_FIX)
             last_i = len(D["c"]) - 1
             sig = {}
             for e in ev:
@@ -1682,6 +1688,7 @@ def study_report(recs, ncoins):
                     label, len(rr_), len(rr_) / float(STUDY_DAYS), alive, surv, ltf_pct, _med([r[6] for r in rr_]), _med([r[7] for r in rr_])))
         lines.append("")
     lines.append("Opt 1=Close-Confirmed | Opt 2=Next-Candle Survived | Combo=Both | LTF=both sub-TF candles/momentum aligned.")
+    lines.append("Entry model: %s" % ("FIXED (entry/ATR/SL/TP at alert-time price, signal candle cannot hit TP/SL)" if STUDY_ENTRY_FIX else "OLD (entry = previous candle close)"))
     return lines
 
 def run_study():
@@ -1806,7 +1813,7 @@ def fetch_hist(sym, tf, days, now_ts):
     return closed
 
 
-def simulate_bt(D, tfmin, tf=None):
+def simulate_bt(D, tfmin, tf=None, entry_fix=False):
     n = len(D["c"])
     engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin)
     atr = atr_rma(D["h"], D["l"], D["c"], ATR_LEN)
@@ -1817,7 +1824,7 @@ def simulate_bt(D, tfmin, tf=None):
     cur = {}
     events = []
     for i in range(WARM_BARS, n):
-        ep0, atr0 = c[i - 1], atr[i - 1]
+        ep0, atr0 = (c[i], atr[i]) if entry_fix else (c[i - 1], atr[i - 1])
         for e in range(3):
             if not ENGINE_ON[e]:
                 continue
@@ -1860,24 +1867,27 @@ def simulate_bt(D, tfmin, tf=None):
                 if not B.act and sT and (not A.act or not USE_GATE[e] or iBear):
                     open_trade(B, True, ep0, atr0, i, mult, mn, mx, fixed)
                     opS = True
-                track(A, False, h[i], l[i])
-                track(B, True, h[i], l[i])
+                if not (entry_fix and opL):
+                    track(A, False, h[i], l[i])
+                if not (entry_fix and opS):
+                    track(B, True, h[i], l[i])
                 if opL:
                     ev = [i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3, A.hit1 or A.hit2, A.act, fixed, None]
                     cur[(e, r, 0)] = ev
                     events.append(ev)
                 if opS:
-                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or A.hit2, B.act, fixed, None]
+                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed, None]
                     cur[(e, r, 1)] = ev
                     events.append(ev)
     return events
 
 
-def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy):
+def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy, fix=False):
     h, l, c = D["h"], D["l"], D["c"]
     n = len(c)
     long_ = side == "LONG"
-    horizon = min(kill - 1, n - 1) if kill is not None else n - 1
+    # fixed model: the flip is only known at the CLOSE of the opposite-signal candle, so that candle still counts and the exit is its close
+    horizon = (min(kill if fix else kill - 1, n - 1)) if kill is not None else n - 1
     risk = abs(entry - sl0)
     if risk < 1e-12 * max(1.0, abs(entry)):
         return None
@@ -1930,6 +1940,84 @@ def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy):
         return "FLIP", stage, horizon, R(px), thirds(stage, px, "FLIP")
     return "OPEN", stage, n - 1, 0.0, 0.0
 
+BT_MODELS = ("PINE", "FIX")
+# row layout (one row = one signal the bot would send):
+#  0 model | 1 tf | 2 coin | 3 engine | 4 side | 5 candle_open_ms | 6 EN | 7 SL | 8 TP1 | 9 TP2 | 10 TP3 | 11 alert_price
+#  12 class (SL/BE/TP2s/TP3/FLIP/OPEN) | 13 stage (0 pre-TP1, 1 TP1 hit, 2 TP2 hit, 3 TP3) | 14 exit_ms | 15 bars_held
+#  16 R gross (strict order) | 17 R gross (script order) | 18 R in pure 1:1 mode | 19 moved_R (alert price vs EN)
+
+
+def _inc(cnt, key, k=1):
+    cnt[key] = cnt.get(key, 0) + k
+
+
+def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt):
+    fix = model == "FIX"
+    tf_ms = tfmin * 60000
+    events = simulate_bt(D, tfmin, tf, fix)
+    by_bar = {}
+    for ev in events:
+        by_bar.setdefault(ev[0], []).append(ev)
+    c, t = D["c"], D["t"]
+    out = []
+    for i in sorted(by_bar):
+        alertable = [e for e in by_bar[i] if ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C)]
+        if not alertable:
+            continue
+        for e in alertable:
+            _inc(cnt, "%s|%d|raw" % (model, e[1]))
+        opposite_conflict = BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1
+        kept, seen = [], set()
+        if opposite_conflict:
+            for e in alertable:
+                _inc(cnt, "%s|%d|conflict" % (model, e[1]))
+        else:
+            for e in alertable:
+                if SKIP_STALE and (e[9] or not e[10]):
+                    _inc(cnt, "%s|%d|stale" % (model, e[1]))
+                    continue
+                if BT_LTF_CONFIRM:
+                    t_open_ms = int(t[i])
+                    both_ok, _ = _ltf_combo_confirm(sub_map, tf, t_open_ms, t_open_ms + tf_ms, e[3])
+                    if not both_ok:
+                        _inc(cnt, "%s|%d|ltf" % (model, e[1]))
+                        continue
+                key = (e[1], e[3])
+                if key in seen:
+                    _inc(cnt, "%s|%d|dup" % (model, e[1]))
+                    continue
+                seen.add(key)
+                kept.append(e)
+        for e in kept:
+            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+            alert_px = c[i]
+            risk0 = abs(ep0 - sl0)
+            if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
+                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
+                _inc(cnt, "%s|%d|invalid" % (model, e[1]))
+                continue
+            st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "strict", fix)
+            sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "script", fix)
+            if st is None or sc is None:
+                _inc(cnt, "%s|%d|invalid" % (model, e[1]))
+                continue
+            cls, stage, j, R, _thirds = st
+            if cls == "OPEN":
+                r11 = 0.0
+                _inc(cnt, "%s|%d|open" % (model, e[1]))
+            elif stage >= 1:
+                r11 = 1.0
+            elif cls == "SL":
+                r11 = -1.0
+            else:
+                r11 = R                      # flipped before TP1 or SL: whatever the exit price gave
+            moved = (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0)
+            _inc(cnt, "%s|%d|sent" % (model, e[1]))
+            out.append((model, tf, name, e[1], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
+                        cls, stage, t[j], j - i, R, sc[3], r11, moved))
+    return out
+
+
 def bt_compute(args):
     sym, name, tf, rows, htf_rows, sub_map = args if len(args) == 6 else (*args, {})
     sub_map = sub_map or {}
@@ -1939,225 +2027,171 @@ def bt_compute(args):
          "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
     H = build_htf_full(htf_rows)
     D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
-    events = simulate_bt(D, tfmin, tf)
-    by_bar = {}
-    for ev in events:
-        by_bar.setdefault(ev[0], []).append(ev)
-    cnt = {"raw": 0, "stale": 0, "conflict": 0, "sent": 0, "open": 0, "invalid_risk": 0, "ltf_filtered": 0}
-    out = []
-    c, t = D["c"], D["t"]
-    for i in sorted(by_bar):
-        alertable = [e for e in by_bar[i] if ENG_ALERT[e[1]] and not (e[2] == 4 and not ALERT_SLOT_C)]
-        if not alertable:
-            continue
-        cnt["raw"] += len(alertable)
-        opposite_conflict = BLOCK_OPPOSITE_SAME_TF and len(set(e[3] for e in alertable)) > 1
-        if opposite_conflict:
-            cnt["conflict"] += 1
-        kept, seen = [], set()
-        if not opposite_conflict:
-            for e in alertable:
-                if SKIP_STALE and (e[9] or not e[10]):
-                    cnt["stale"] += 1
-                    continue
-                if BT_LTF_CONFIRM:
-                    t_open_ms = int(t[i])
-                    t_close_ms = t_open_ms + tf_ms
-                    both_ok, _ = _ltf_combo_confirm(sub_map, tf, t_open_ms, t_close_ms, e[3])
-                    if not both_ok:
-                        cnt["ltf_filtered"] += 1
-                        continue
-                key = (e[1], e[3])
-                if key in seen:
-                    continue
-                seen.add(key)
-                kept.append(e)
-        first_pine_side = {}
-        for e in alertable:
-            first_pine_side.setdefault(e[3], e)
-        first_bot_side = {}
-        for e in kept:
-            first_bot_side.setdefault(e[3], e)
-        for e in alertable:
-            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
-            alert_px = c[i]
-            risk0 = abs(ep0 - sl0)
-            if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
-                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
-                cnt["invalid_risk"] += 1
-                continue
-            row = [tf, name, e[1], side, t[i], 1 if first_pine_side.get(side) is e else 0, ep0, sl0, t1, t2, t3, alert_px, 0]
-            row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))
-            ok = True
-            open_px = D["o"][i + 1] if i + 1 < len(D["o"]) else alert_px
-            for entry in (ep0, alert_px, open_px):
-                st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
-                sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
-                if st is None or sc is None:
-                    ok = False
-                    break
-                risk = abs(entry - sl0)
-                cost = 2.0 * BT_FEE_PCT / 100.0 * entry / risk
-                row += [st[0], st[1], t[st[2]], st[3], st[4], cost, sc[3]]
-            if not ok:
-                continue
-            if row[14] == "OPEN":
-                cnt["open"] += 1
-            cnt["sent"] += 1
-            out.append(tuple(row))
-        for e in kept:
-            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
-            alert_px = c[i]
-            risk0 = abs(ep0 - sl0)
-            if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
-                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
-                cnt["invalid_risk"] += 1
-                continue
-            row = [tf, name, e[1], side, t[i], 1 if first_bot_side[side] is e else 0, ep0, sl0, t1, t2, t3, alert_px, 1]
-            row.append((alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0))
-            ok = True
-            open_px = D["o"][i + 1] if i + 1 < len(D["o"]) else alert_px
-            for entry in (ep0, alert_px, open_px):
-                st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "strict")
-                sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, e[12], "script")
-                if st is None or sc is None:
-                    ok = False
-                    break
-                risk = abs(entry - sl0)
-                cost = 2.0 * BT_FEE_PCT / 100.0 * entry / risk
-                row += [st[0], st[1], t[st[2]], st[3], st[4], cost, sc[3]]
-            if not ok:
-                continue
-            if row[14] == "OPEN":
-                cnt["open"] += 1
-            cnt["sent"] += 1
-            out.append(tuple(row))
+    cnt, out = {}, []
+    for model in BT_MODELS:
+        out += _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt)
     return out, cnt
 
 
-_BT_OFF = {"EN": 14, "ALERT": 21, "OPEN": 28}
-
-
-def bt_stats(trs, model):
-    o = _BT_OFF[model]
-    done = [r for r in trs if r[o] != "OPEN"]
+def bt_stats(rows):
+    done = [r for r in rows if r[12] != "OPEN"]
     n = len(done)
     if n == 0:
         return None
-    cls = {}
-    stage_cls = {}
+    cat = {}
     for r in done:
-        c_name = r[o]
-        stg = r[o + 1]
-        cls[c_name] = cls.get(c_name, 0) + 1
-        sk = f"{c_name}_s{stg}"
-        stage_cls[sk] = stage_cls.get(sk, 0) + 1
-    seq = sorted(done, key=lambda r: r[o + 2])
-    net = [r[o + 3] - r[o + 5] for r in seq]
-    nett = [r[o + 4] - r[o + 5] for r in seq]
-    eq = peak = dd = 0.0
-    streak = best_streak = 0
-    for x in net:
-        eq += x
-        peak = max(peak, eq)
-        dd = max(dd, peak - eq)
-        streak = streak + 1 if x < 0 else 0
-        best_streak = max(best_streak, streak)
-    gp = sum(x for x in net if x > 0)
-    gl = -sum(x for x in net if x < 0)
-    w_r = {}
-    for s_val in (0, 1, 2, 3):
-        sub_s = [r[o + 3] - r[o + 5] for r in done if r[o + 1] == s_val]
-        w_r[s_val] = (sum(sub_s) / n) if sub_s else 0.0
+        k = ("FLIP%d" % min(r[13], 2)) if r[12] == "FLIP" else r[12]
+        cat[k] = cat.get(k, 0) + 1
+    sl = cat.get("SL", 0)
+    tp1 = sum(1 for r in done if r[13] >= 1)
+    tp2 = sum(1 for r in done if r[13] >= 2)
+    tp3 = sum(1 for r in done if r[13] >= 3)
+    Rm = [r[16] for r in done]
+    gp = sum(x for x in Rm if x > 0)
+    gl = -sum(x for x in Rm if x < 0)
+    r11 = [r[18] for r in done]
     return {
-        "n": n, "cls": cls, "stage_cls": stage_cls, "w_r": w_r,
-        "r1": 100.0 * sum(1 for r in done if r[o + 1] >= 1) / n,
-        "r2": 100.0 * sum(1 for r in done if r[o + 1] >= 2) / n,
-        "r3": 100.0 * sum(1 for r in done if r[o + 1] >= 3) / n,
-        "win": 100.0 * sum(1 for x in net if x > 0) / n,
-        "avg": sum(net) / n, "avg_t": sum(nett) / n,
-        "avg_gross": sum(r[o + 3] for r in done) / n,
-        "avg_script": sum(r[o + 6] - r[o + 5] for r in done) / n,
-        "pf": (gp / gl) if gl > 0 else float("inf"),
-        "dd": dd, "streak": best_streak, "total": sum(net),
+        "n": n, "open": len(rows) - n, "cat": cat, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+        "wr11": (100.0 * tp1 / (tp1 + sl)) if (tp1 + sl) else float("nan"),
+        "avg11": sum(r11) / n, "avgm": sum(Rm) / n, "avgs": sum(r[17] for r in done) / n,
+        "sum": sum(Rm), "pf": (gp / gl) if gl > 0 else float("inf"),
+        "bars": _med([r[15] for r in done]),
     }
 
 
-def _bt_row(label, st):
+def _pct(st, k):
+    return 100.0 * st["cat"].get(k, 0) / st["n"]
+
+
+def _bt_row(label, st, share=None):
     if not st:
-        return "  %-9s no trades" % label
-    pc = lambda k: 100.0 * st["cls"].get(k, 0) / st["n"]
-    ps = lambda k: 100.0 * st["stage_cls"].get(k, 0) / st["n"]
-    return ("  %-9s n=%d | SL %.0f%% BE(s1) %.0f%% TSL/TP2s(s2) %.0f%% TP3(s3) %.0f%% | FLIP s0/s1/s2: %.0f%%/%.0f%%/%.0f%% "
-            "| hit1:1(TP1) %.0f%% TP2 %.0f%% TP3 %.0f%% | wR s0/s1/s2/s3: %+.2f/%+.2f/%+.2f/%+.2f | win %.0f%% | avg %+.2fR "
-            "(thirds %+.2fR, script %+.2fR) | PF %.2f | maxDD %.1fR | run %d" % (
-                label, st["n"], pc("SL"), pc("BE"), pc("TP2s"), pc("TP3"),
-                ps("FLIP_s0"), ps("FLIP_s1"), ps("FLIP_s2"),
-                st["r1"], st["r2"], st["r3"],
-                st["w_r"][0], st["w_r"][1], st["w_r"][2], st["w_r"][3],
-                st["win"], st["avg"], st["avg_t"], st["avg_script"], min(st["pf"], 99.0), st["dd"], st["streak"]))
+        return "  %-9s no closed trades" % label
+    sh = (" (%.0f%% of TF)" % share) if share is not None else ""
+    flip_after = _pct(st, "FLIP1") + _pct(st, "FLIP2")
+    return ("  %-9s n=%d%s | SL %.0f%% | flip before TP1 %.0f%% | reach TP1(1:1) %.0f%% = trail-BE %.0f%% + trail-TP2 %.0f%% + TP3 %.0f%% + flip after %.0f%% "
+            "| reach TP2 %.0f%% TP3 %.0f%% | 1:1 win-rate %.0f%% avg %+.2fR | managed avg %+.2fR (script-order %+.2fR) sum %+.0fR PF %.2f | median hold %g bars" % (
+                label, st["n"], sh, _pct(st, "SL"), _pct(st, "FLIP0"), 100.0 * st["tp1"] / st["n"],
+                _pct(st, "BE"), _pct(st, "TP2s"), _pct(st, "TP3"), flip_after,
+                100.0 * st["tp2"] / st["n"], 100.0 * st["tp3"] / st["n"],
+                st["wr11"], st["avg11"], st["avgm"], st["avgs"], st["sum"], min(st["pf"], 99.0), st["bars"]))
+
+
+def _bt_row_short(label, st):
+    if not st:
+        return "%-9s no trades" % label
+    trail = _pct(st, "BE") + _pct(st, "TP2s")
+    flip = _pct(st, "FLIP0") + _pct(st, "FLIP1") + _pct(st, "FLIP2")
+    return "%-9s n=%d SL%.0f TP1 %.0f TP2 %.0f TP3 %.0f trail%.0f flip%.0f | 1:1 %.0f%% %+.2fR | mgd %+.2fR" % (
+        label, st["n"], _pct(st, "SL"), 100.0 * st["tp1"] / st["n"], 100.0 * st["tp2"] / st["n"],
+        100.0 * st["tp3"] / st["n"], trail, flip, st["wr11"], st["avg11"], st["avgm"])
+
+
+def _bt_cnt(counters, tf, model, e, key):
+    cn = counters.get(tf, {})
+    if e is None:
+        return sum(cn.get("%s|%d|%s" % (model, k, key), 0) for k in range(3))
+    return cn.get("%s|%d|%s" % (model, e, key), 0)
+
+
+def _delta(a, b):
+    return ("%+.1f%%" % (100.0 * (b - a) / a)) if a else "n/a"
 
 
 def bt_report(trades, counters, ncoins, fetch_summary=None):
-    lines = [
-        "BACKTEST 2-LAYER + STAGE/X/ENTRY REPORT | MEXC | %d coins | fee %.2f%% per side | LTF_CONFIRM=%s" % (
-            ncoins, BT_FEE_PCT, "ON" if BT_LTF_CONFIRM else "OFF"),
-        "Stages: s0=pre-TP1 (SL/FLIP), s1=TP1 hit (BE/FLIP), s2=TP2 hit (TP2s trailing/FLIP), s3=TP3. wR = weighted R contribution.",
-        ""
+    full = [
+        "BACKTEST - ENTRY FIX STUDY | MEXC | %d coins | NO fees / NO slippage | LTF_CONFIRM=%s" % (ncoins, "ON" if BT_LTF_CONFIRM else "OFF"),
+        "PINE = old behaviour (entry = previous candle close, signal candle checked for TP/SL, flip exit at previous close).",
+        "FIX  = entry/ATR/SL/TP anchored on the SIGNAL candle close, signal candle cannot hit TP/SL, flip exit at the opposite-signal candle close.",
+        "Only signals the bot would send (after opposite-block / dedupe / stale rules). One engine's continuation signals while its trade is open are not signals.",
+        "Outcome classes (% of signals): SL = stopped before TP1 | flip before TP1 | reach TP1 = the 1:1 target = trail-BE (stopped at entry) + trail-TP2 (stopped at TP1 after TP2) + TP3 + flip after TP1.",
+        "1:1 win-rate = TP1 / (TP1 + SL) ; 1:1 avg R = +1 TP1 first, -1 SL first, exit price R if flipped first. managed R = real script management (BE trail, TP2/TP3, flip).",
+        "",
     ]
+    short = list(full[:3]) + [full[4], full[5], ""]
+    fix_rows_all = [r for r in trades if r[0] == "FIX"]
     for tf in BT_TFS:
-        trs = [r for r in trades if r[0] == tf]
-        cn = counters.get(tf, {})
-        span = ""
-        if trs:
-            span = " | %s to %s" % (datetime.fromtimestamp(min(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
-                                    datetime.fromtimestamp(max(r[4] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
-        lines.append("%s | signals sent %d (engine-level %d) | skipped: stale %d, opposite %d, ltf %d, invalid-risk %d, open %d%s" % (
-            tf_label(tf), sum(1 for r in trs if r[5]), len(trs), cn.get("stale", 0), cn.get("conflict", 0),
-            cn.get("ltf_filtered", 0), cn.get("invalid_risk", 0), cn.get("open", 0), span))
+        trs = [r for r in trades if r[1] == tf]
+        if not trs:
+            continue
+        span = " | %s to %s" % (datetime.fromtimestamp(min(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                                datetime.fromtimestamp(max(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        head = "=== %s%s ===" % (tf_label(tf), span)
+        full.append(head)
+        short.append(head)
         if fetch_summary and tf in fetch_summary:
             fs = fetch_summary[tf]
-            lines.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
-                         (fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
-        for is_bot, mode_name in ((0, "PINE"), (1, "BOT")):
-            sub = [r for r in trs if r[12] == is_bot]
-            for model, title in (
-                ("EN", "entry = script EN"),
-                ("ALERT", "entry = alert close"),
-                ("OPEN", "entry = next candle open"),
-            ):
-                lines.append(" %s %s: %s" % (mode_name, model, title))
+            full.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" % (fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
+        pa, fa = _bt_cnt(counters, tf, "PINE", None, "sent"), _bt_cnt(counters, tf, "FIX", None, "sent")
+        cl = "  SIGNALS SENT: PINE %d -> FIX %d (%s) | skipped PINE: stale %d, opposite %d, dup %d | FIX: stale %d, opposite %d, dup %d" % (
+            pa, fa, _delta(pa, fa),
+            _bt_cnt(counters, tf, "PINE", None, "stale"), _bt_cnt(counters, tf, "PINE", None, "conflict"), _bt_cnt(counters, tf, "PINE", None, "dup"),
+            _bt_cnt(counters, tf, "FIX", None, "stale"), _bt_cnt(counters, tf, "FIX", None, "conflict"), _bt_cnt(counters, tf, "FIX", None, "dup"))
+        full.append(cl)
+        short.append(cl)
+        for e in range(3):
+            a_, b_ = _bt_cnt(counters, tf, "PINE", e, "sent"), _bt_cnt(counters, tf, "FIX", e, "sent")
+            ln = "    %-9s PINE %d -> FIX %d (%s)" % (ENG_NAMES[e], a_, b_, _delta(a_, b_))
+            full.append(ln)
+            short.append(ln)
+        for model, title in (("FIX", "FIX (entry fixed) <- decision table"), ("PINE", "PINE (old entry) <- reference")):
+            sub = [r for r in trs if r[0] == model]
+            full.append(" " + title)
+            if model == "FIX":
+                short.append(" " + title)
+            tot = len(sub) or 1
+            for e in range(3):
+                se = [r for r in sub if r[3] == e]
+                full.append(_bt_row(ENG_NAMES[e], bt_stats(se), 100.0 * len(se) / tot))
+                if model == "FIX":
+                    short.append(_bt_row_short(ENG_NAMES[e], bt_stats(se)))
+            full.append(_bt_row("ALL", bt_stats(sub)))
+            if model == "FIX":
+                short.append(_bt_row_short("ALL", bt_stats(sub)))
                 for e in range(3):
-                    lines.append(_bt_row(ENG_NAMES[e], bt_stats([r for r in sub if r[2] == e], model)))
-                lines.append(_bt_row("ALL msgs", bt_stats([r for r in sub if r[5]], model)))
-
-        prim_bot = [r for r in trs if r[12] == 1 and r[5] and r[21] != "OPEN" and r[28] != "OPEN"]
-        if prim_bot:
-            x_diffs = [(r[23] - r[25]) - (r[30] - r[32]) for r in prim_bot]
-            lines.append(" X Delta (ALERT net R - OPEN net R, BOT ALL msgs): mean %+.3fR | median %+.3fR | n=%d" % (
-                sum(x_diffs) / len(x_diffs), _med(x_diffs), len(x_diffs)))
-
-        lines.append(" Chase buckets (ALL msgs, ALERT entry):")
-        prim = [r for r in trs if r[5]]
-        for lo, hi, lab in ((-9e9, 0.0, "behind EN (<0R)"), (0.0, 0.25, "0 - 0.25R"), (0.25, 0.5, "0.25 - 0.5R"), (0.5, 1.0, "0.5 - 1R"), (1.0, 9e9, "above 1R")):
-            st = bt_stats([r for r in prim if lo <= r[13] < hi], "ALERT")
-            lines.append("   %-16s %s" % (lab, ("n=%d | win %.0f%% | avg %+.2fR | PF %.2f" % (st["n"], st["win"], st["avg"], min(st["pf"], 99.0))) if st else "-"))
-        lines.append("")
-    return lines
+                    for sd in ("LONG", "SHORT"):
+                        sx = [r for r in sub if r[3] == e and r[4] == sd]
+                        if sx:
+                            full.append(_bt_row("%s %s" % (ENG_NAMES[e][:4], sd[:1]), bt_stats(sx)))
+        full.append("")
+        short.append("")
+    # ranking of engine x timeframe (FIX) by pure 1:1 average R, with a time-split stability check
+    def _rank(keyf, title, min_n=50):
+        groups = {}
+        for r in fix_rows_all:
+            groups.setdefault(keyf(r), []).append(r)
+        rk = []
+        for k, g in groups.items():
+            st = bt_stats(g)
+            if not st or st["n"] < min_n:
+                continue
+            mid = _med([r[5] for r in g])
+            h1, h2 = bt_stats([r for r in g if r[5] < mid]), bt_stats([r for r in g if r[5] >= mid])
+            rk.append((st["avg11"], k, st, h1, h2))
+        rk.sort(key=lambda x: -x[0])
+        lines = [title]
+        for idx, (_, k, st, h1, h2) in enumerate(rk, 1):
+            lines.append("  %2d. %-22s n=%-5d TP1 %.0f%% SL %.0f%% | 1:1 WR %.0f%% avg %+.2fR (1st half %s / 2nd half %s) | managed %+.2fR | sum %+.0fR" % (
+                idx, k, st["n"], 100.0 * st["tp1"] / st["n"], _pct(st, "SL"), st["wr11"], st["avg11"],
+                ("%+.2f" % h1["avg11"]) if h1 else "-", ("%+.2f" % h2["avg11"]) if h2 else "-", st["avgm"], st["sum"]))
+        return lines
+    rk1 = _rank(lambda r: "%s %s" % (ENG_NAMES[r[3]], tf_label(r[1])), "RANKING FIX - engine x timeframe (by 1:1 avg R, n>=50)")
+    rk2 = _rank(lambda r: "%s %s %s" % (ENG_NAMES[r[3]], tf_label(r[1]), r[4]), "RANKING FIX - engine x timeframe x side (by 1:1 avg R, n>=50)")
+    full += rk1 + [""] + rk2
+    short += rk1
+    return full, short
 
 
 def bt_write_csv(trades, path):
     import csv
-    head = ["tf", "coin", "engine", "side", "candle_open_utc", "is_message", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "is_bot", "moved_R"]
-    for m in ("EN", "ALERT", "OPEN"):
-        head += ["%s_class" % m, "%s_stage" % m, "%s_exit_utc" % m, "%s_R" % m, "%s_R_thirds" % m, "%s_fee_R" % m, "%s_R_script_order" % m]
+    head = ["model", "tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price",
+            "class", "stage", "exit_utc", "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "moved_R"]
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(head)
         for r in trades:
             row = list(r)
-            row[2] = ENG_NAMES[r[2]]
-            for k in (4, 16, 23, 30):
+            row[3] = ENG_NAMES[r[3]]
+            for k in (5, 14):
                 row[k] = datetime.fromtimestamp(r[k] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
             w.writerow(row)
 
@@ -2184,8 +2218,8 @@ def run_backtest():
     coins = sorted(syms, key=lambda x: -vol.get(x, 0))
     if BT_COINS > 0:
         coins = coins[:BT_COINS]
-    print("backtest: %d coins, timeframes %s, fee %.2f%%/side, ltf_confirm=%s" % (
-        len(coins), ",".join(BT_TFS), BT_FEE_PCT, BT_LTF_CONFIRM))
+    print("backtest: %d coins, timeframes %s, entry-fix study (no fees), ltf_confirm=%s" % (
+        len(coins), ",".join(BT_TFS), BT_LTF_CONFIRM))
     htf_days = 400
     from concurrent.futures import ProcessPoolExecutor
     trades, counters = [], {}
@@ -2245,7 +2279,7 @@ def run_backtest():
         fs = fetch_summary[tf]
         print("  %s data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
               (tf_label(tf), fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
-    lines = bt_report(trades, counters, len(coins), fetch_summary)
+    lines, tg_lines = bt_report(trades, counters, len(coins), fetch_summary)
     text = "\n".join(lines)
     print("\n" + text)
     try:
@@ -2256,7 +2290,7 @@ def run_backtest():
     except Exception as err:
         print("could not save files:", err)
     chunk = ""
-    for ln in lines:
+    for ln in tg_lines:          # Telegram gets the short decision table; the full report + CSV are in the run artifact
         if len(chunk) + len(ln) > 3500:
             tg_send(chunk)
             chunk = ""
