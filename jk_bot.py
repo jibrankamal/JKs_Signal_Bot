@@ -118,6 +118,7 @@ ONCE_WINDOW = int(os.environ.get("ONCE_WINDOW", "1800"))   # --once: only scan c
 FORCE_RESCAN = os.environ.get("FORCE_RESCAN", "0") == "1"      # manual test run: ignore "already sent / already scanned" memory
 SCAN_SUMMARY = os.environ.get("SCAN_SUMMARY", "0") == "1"  # send "scan finished" message even when 0 signals
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.json")
+HIST_PREFIX = "hist|"
 # ============================================================
 
 NAN = float("nan")
@@ -471,7 +472,7 @@ def simulate(D, tfmin, tf=None, sim_bars=3000):
                 if opL:
                     events.append((i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3, A.hit1 or A.hit2, A.act, fixed))
                 if opS:
-                    events.append((i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed))
+                    events.append((i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, A.hit1 or A.hit2, B.act, fixed))
     return events
 
 
@@ -978,23 +979,98 @@ def tg_only(text):
     return False
 
 
+def _hist_key(sym, tf):
+    return "%s%s|%s" % (HIST_PREFIX, sym, tf)
+
+
+def _valid_hist_entry(entry):
+    return (
+        isinstance(entry, dict)
+        and entry.get("side") in ("LONG", "SHORT")
+        and entry.get("engine") in ENG_NAMES
+        and isinstance(entry.get("bar_t"), (int, float))
+    )
+
+
+def get_prev_signal(state, sym, tf, current_bar_t=None):
+    """Return the most recent recorded signal entry for (sym, tf) before current_bar_t (or latest if None)."""
+    entry = state.get(_hist_key(sym, tf))
+    if not _valid_hist_entry(entry):
+        return None
+    if current_bar_t is not None and entry["bar_t"] == current_bar_t:
+        prev = entry.get("prev")
+        return prev if _valid_hist_entry(prev) else None
+    return entry
+
+
+def format_prev_signal(prev_entry):
+    if not _valid_hist_entry(prev_entry):
+        return "None"
+    side_label = "Long" if prev_entry["side"] == "LONG" else "Short"
+    return "%s (%s)" % (side_label, prev_entry["engine"])
+
+
+def record_signal_history(state, sym, tf, side, engine, bar_t):
+    """Store the latest signal for (sym, tf) in state while preserving its immediate predecessor."""
+    if side not in ("LONG", "SHORT") or engine not in ENG_NAMES or not isinstance(bar_t, (int, float)):
+        return
+    hkey = _hist_key(sym, tf)
+    cur = state.get(hkey)
+    if _valid_hist_entry(cur) and cur["bar_t"] == bar_t:
+        return
+    new_entry = {
+        "symbol": sym,
+        "tf": tf,
+        "side": side,
+        "engine": engine,
+        "bar_t": bar_t,
+    }
+    if _valid_hist_entry(cur):
+        new_entry["prev"] = {
+            "symbol": cur.get("symbol", sym),
+            "tf": cur.get("tf", tf),
+            "side": cur["side"],
+            "engine": cur["engine"],
+            "bar_t": cur["bar_t"],
+        }
+    state[hkey] = new_entry
+
+
 def load_state():
-    """Memory of what was already sent / scanned (so the same signal is never sent twice). Old entries are dropped."""
+    """Memory of what was already sent / scanned (deduplication) plus persistent previous-signal history."""
     try:
         with open(STATE_FILE, "r") as f:
             st = json.load(f)
     except Exception:
         return {}
+    if not isinstance(st, dict):
+        return {}
     cutoff = (time.time() - 10 * 86400) * 1000
-    return {k: v for k, v in st.items() if isinstance(v, (int, float)) and v >= cutoff}
+    out = {}
+    for k, v in st.items():
+        if isinstance(k, str) and k.startswith(HIST_PREFIX):
+            if _valid_hist_entry(v):
+                out[k] = v
+        elif isinstance(v, (int, float)) and v >= cutoff:
+            out[k] = v
+    return out
 
 
 def save_state(st):
+    tmp_path = STATE_FILE + ".tmp"
     try:
-        with open(STATE_FILE, "w") as f:
+        with open(tmp_path, "w") as f:
             json.dump(st, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, STATE_FILE)
     except Exception as ex:
         print("state save error:", ex)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def fmt(x, dec):
@@ -1005,16 +1081,19 @@ def tf_label(tf):
     return tf.upper()
 
 
-def build_message(name, tf, side, evs, dec, wm, wmap_known, last_close):
+def build_message(name, tf, side, evs, dec, wm, wmap_known, last_close, prev_signal=None):
     """wm = ((weex_symbol, weex_precision), price_multiplier) or None
 
-    LONG | BTCUSDT.P | 1H
-    EN: 45,705.0
-    SL: 44,400.4 (2.9%)
-    TP1: 47,009.6
-    TP2: 48,351.3
-    TP3: 49,731.4
-    Current Price: 46,683.9
+    🟢 LONG | DOTUSDT.P | 1H
+    Engine: Sniper
+    Previous Signal: Short (Elite)
+
+    EN: 0.5470
+    SL: 0.5276 (3.5%)
+    TP1: 0.5664
+    TP2: 0.5864
+    TP3: 0.6072
+    Current Price: 0.5443
     """
     icon = "🟢" if side == "LONG" else "🔴"
     shown = name
@@ -1028,7 +1107,13 @@ def build_message(name, tf, side, evs, dec, wm, wmap_known, last_close):
                 shown = wsym                       # trade it under the WEEX name (prices already converted to the WEEX unit)
         else:
             tag = " | WEEX❌"
-    lines = ["%s %s | %s.P | %s%s" % (icon, side, shown, tf_label(tf), tag)]
+    engine_name = ENG_NAMES[evs[0][1]] if evs else "None"
+    lines = [
+        "%s %s | %s.P | %s%s" % (icon, side, shown, tf_label(tf), tag),
+        "Engine: %s" % engine_name,
+        "Previous Signal: %s" % format_prev_signal(prev_signal),
+        "",
+    ]
 
     def f(x):
         v = x * mult
@@ -1163,7 +1248,9 @@ def scan(tf, state, wmap):
             key = "%s|%s|%s" % (sym, tf, side)
             if not FORCE_RESCAN and state.get(key) == bar_t:
                 continue                                   # already sent for this candle
-            msgs.append((key, bar_t, build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close)))
+            prev_sig = get_prev_signal(state, sym, tf, bar_t)
+            engine_name = ENG_NAMES[se[0][1]]
+            msgs.append((key, sym, side, engine_name, bar_t, build_message(info["name"], tf, side, se, info["dec"], wm, bool(wmap), last_close, prev_sig)))
     stats = ("contracts %d | non-crypto skipped %d + stock-like %d | candles loaded %d | fresh %d | "
              "stale skipped %d | opposite-signal skipped %d | signals %d" % (len(syms), len(EXCLUDED), len(FLATX), LOADED[0], FRESH[0], STALE[0], CONFLICT[0], len(msgs)))
     print("done in %ds | %s" % (time.time() - t0, stats))
@@ -1174,15 +1261,17 @@ def scan(tf, state, wmap):
             extra = "\nSkipped as non-crypto (examples): " + ", ".join(skipped[:18])
         tg_send("ℹ️ Scan done (%s, %s)\n%s%s" % (tf_label(tf), DATA_SOURCE, stats.replace(" | ", "\n"), extra))
     send = msgs if MAX_SIGNALS <= 0 else msgs[:MAX_SIGNALS]
-    for key, bar_t, m in send:
+    for key, sym, side, engine_name, bar_t, m in send:
         if tg_send(m):
             state[key] = bar_t                             # remember only what was really delivered
+            record_signal_history(state, sym, tf, side, engine_name, bar_t)
         time.sleep(1.1)
     if MAX_SIGNALS > 0 and len(msgs) > MAX_SIGNALS:
         rest = msgs[MAX_SIGNALS:]
-        if tg_send("➕ %d more signals (%s):\n%s" % (len(rest), tf_label(tf), "\n".join(m.split("\n")[0] for _, _, m in rest[:60]))):
-            for key, bar_t, _ in rest:
+        if tg_send("➕ %d more signals (%s):\n%s" % (len(rest), tf_label(tf), "\n".join(m.split("\n")[0] for _, _, _, _, _, m in rest[:60]))):
+            for key, sym, side, engine_name, bar_t, _ in rest:
                 state[key] = bar_t
+                record_signal_history(state, sym, tf, side, engine_name, bar_t)
     save_state(state)
 
 
@@ -1820,7 +1909,7 @@ def simulate_bt(D, tfmin, tf=None):
                     cur[(e, r, 0)] = ev
                     events.append(ev)
                 if opS:
-                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed, None]
+                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or A.hit2, B.act, fixed, None]
                     cur[(e, r, 1)] = ev
                     events.append(ev)
     return events
