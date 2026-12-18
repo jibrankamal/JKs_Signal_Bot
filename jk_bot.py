@@ -27,7 +27,7 @@ import re
 import sys
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -1768,7 +1768,7 @@ def run_study():
 BT_TFS = [x.strip().lower() for x in os.environ.get("BT_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))
 BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))
-BT_CAPS = {"15m": 90, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}
+BT_CAPS = {"5m": 30, "15m": 90, "30m": 180, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}
 BT_MIN_BARS = 100
 BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
 BT_LTF_CONFIRM = os.environ.get("BT_LTF_CONFIRM", "0") == "1"
@@ -1951,7 +1951,7 @@ def _inc(cnt, key, k=1):
     cnt[key] = cnt.get(key, 0) + k
 
 
-def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt):
+def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
     fix = model == "FIX"
     tf_ms = tfmin * 60000
     events = simulate_bt(D, tfmin, tf, fix)
@@ -2014,12 +2014,14 @@ def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt):
             moved = (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0)
             _inc(cnt, "%s|%d|sent" % (model, e[1]))
             out.append((model, tf, name, e[1], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
-                        cls, stage, t[j], j - i, R, sc[3], r11, moved))
+                        cls, stage, t[j], j - i, R, sc[3], r11, moved,
+                        (_features(ctx, i, side, t[i]) if (ctx is not None and fix) else None)))
     return out
 
 
 def bt_compute(args):
-    sym, name, tf, rows, htf_rows, sub_map = args if len(args) == 6 else (*args, {})
+    a_ = list(args) + [None] * (7 - len(args))
+    sym, name, tf, rows, htf_rows, sub_map, btc = a_[:7]
     sub_map = sub_map or {}
     tfmin = TF_MIN[tf]
     tf_ms = tfmin * 60000
@@ -2028,8 +2030,9 @@ def bt_compute(args):
     H = build_htf_full(htf_rows)
     D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
     cnt, out = {}, []
+    ctx = _feat_ctx(D, btc, tfmin)
     for model in BT_MODELS:
-        out += _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt)
+        out += _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx)
     return out, cnt
 
 
@@ -2095,6 +2098,379 @@ def _bt_cnt(counters, tf, model, e, key):
 
 def _delta(a, b):
     return ("%+.1f%%" % (100.0 * (b - a) / a)) if a else "n/a"
+
+
+# ============================================================
+# RESEARCH HARNESS: features per signal, 3-way time split, filter scan, portfolio, drawdown, locked baseline
+# ============================================================
+FEATURES = ["atr_pct", "range_atr", "body_ratio", "wick_dir", "wick_opp", "close_pos", "vol_ratio", "trend_dist",
+            "ema_slope", "htf_dist", "htf_candle", "prior_ret10", "prior_ret30", "sweep_depth", "signal_move",
+            "btc_trend", "btc_mom", "confl", "prev_rel", "bars_since_prev", "cluster"]
+FEAT_LOG_ONLY = ["breadth", "hour", "weekday"]          # written to the CSV, not used by the rule scan
+SPLIT_DEV, SPLIT_VAL = 0.55, 0.75                        # per timeframe, by calendar time: dev | validation | untouched test
+SCAN_MIN_N = 150                                         # min signals kept on dev
+SCAN_MIN_KEEP = 0.35                                     # a rule must keep at least 35% of the dev signals
+SCAN_DEV_GAIN, SCAN_VAL_GAIN = 0.03, 0.02                # needed 1:1 avg-R gain (kept vs all) on dev and on validation
+SCAN_VAL_MIN_N = 100
+SCAN_VAL_Z = 2.0                                         # validation gain must also be >= 2 standard errors (guards against lucky rules)
+PORT_DEV_MIN, PORT_VAL_MIN = 0.03, 0.02                  # a group enters the setup if it is at least this good on dev AND validation
+BT_BASELINE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bt_baseline.json")
+BT_TF_ORDER = ["5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"]
+
+
+def _feat_ctx(D, btc, tfmin):
+    c, h, l, v = D["c"], D["h"], D["l"], D["v"]
+    ctx = {"D": D, "atr": atr_rma(h, l, c, ATR_LEN), "ema": ema(c, 200), "vavg": sma(v, 20),
+           "k": max(3, int(round(4320.0 / tfmin))), "bidx": None}
+    if btc and btc.get("t"):
+        ctx["bidx"] = {t_: j for j, t_ in enumerate(btc["t"])}
+        ctx["bc"], ctx["bema"] = btc["c"], btc["ema"]
+    return ctx
+
+
+def _features(ctx, i, side, t_ms):
+    D = ctx["D"]
+    o, h, l, c, v = D["o"], D["h"], D["l"], D["c"], D["v"]
+    sg = 1.0 if side == "LONG" else -1.0
+    a = ctx["atr"][i]
+    ok = a == a and a > 0 and c[i] > 0
+    f = {k: NAN for k in FEATURES}
+    rng = h[i] - l[i]
+    if ok:
+        f["atr_pct"] = a / c[i] * 100.0
+        f["range_atr"] = rng / a
+    if rng > 0:
+        lw = (min(o[i], c[i]) - l[i]) / rng
+        uw = (h[i] - max(o[i], c[i])) / rng
+        f["body_ratio"] = abs(c[i] - o[i]) / rng
+        f["wick_dir"] = lw if sg > 0 else uw
+        f["wick_opp"] = uw if sg > 0 else lw
+        f["close_pos"] = (c[i] - l[i]) / rng if sg > 0 else (h[i] - c[i]) / rng
+    va = ctx["vavg"][i - 1]
+    if va == va and va > 0:
+        f["vol_ratio"] = v[i] / va
+    e_, e20 = ctx["ema"][i], ctx["ema"][i - 20]
+    if ok and e_ == e_:
+        f["trend_dist"] = sg * (c[i] - e_) / a
+        if e20 == e20:
+            f["ema_slope"] = sg * (e_ - e20) / a
+    he = D["hEma"][i]
+    if ok and he == he:
+        f["htf_dist"] = sg * (c[i] - he) / a
+    f["htf_candle"] = sg * (1.0 if D["hBull"][i] else -1.0 if D["hBear"][i] else 0.0)
+    if ok:
+        f["prior_ret10"] = sg * (c[i - 1] - c[i - 11]) / a
+        if i >= 31:
+            f["prior_ret30"] = sg * (c[i - 1] - c[i - 31]) / a
+        f["sweep_depth"] = ((min(l[i - 10:i]) - l[i]) if sg > 0 else (h[i] - max(h[i - 10:i]))) / a
+        f["signal_move"] = sg * (c[i] - c[i - 1]) / a
+    if ctx["bidx"] is not None:
+        bi = ctx["bidx"].get(t_ms)
+        if bi is not None:
+            be, bc = ctx["bema"][bi], ctx["bc"][bi]
+            if be == be and be > 0:
+                f["btc_trend"] = sg * (bc - be) / be * 100.0
+            k = ctx["k"]
+            if bi >= k and ctx["bc"][bi - k] > 0:
+                f["btc_mom"] = sg * (bc / ctx["bc"][bi - k] - 1.0) * 100.0
+    dt = datetime.fromtimestamp(t_ms / 1000.0, timezone.utc)
+    f["hour"], f["weekday"] = float(dt.hour), float(dt.weekday())
+    return f
+
+
+def bt_post_features(trades):
+    """Adds the features that need the other signals: confluence, previous signal, cluster size, market flow."""
+    fix = [r for r in trades if r[0] == "FIX" and r[20] is not None]
+    by_ct = {}
+    for r in fix:
+        by_ct.setdefault((r[1], r[2]), []).append(r)
+    for (tf, coin), g in by_ct.items():
+        g.sort(key=lambda r: r[5])
+        tf_ms = TF_MIN[tf] * 60000
+        engs = {}
+        for r in g:
+            engs.setdefault((r[5], r[4]), set()).add(r[3])
+        prev_t, prev_side = None, None
+        idx = 0
+        while idx < len(g):
+            j = idx
+            while j < len(g) and g[j][5] == g[idx][5]:
+                j += 1
+            for r in g[idx:j]:
+                r[20]["confl"] = float(len(engs[(r[5], r[4])]))
+                if prev_t is None:
+                    r[20]["prev_rel"], r[20]["bars_since_prev"] = 0.0, NAN
+                else:
+                    r[20]["prev_rel"] = 1.0 if prev_side == r[4] else -1.0
+                    r[20]["bars_since_prev"] = (r[5] - prev_t) / float(tf_ms)
+            prev_t, prev_side = g[idx][5], g[idx][4]
+            idx = j
+    by_tf = {}
+    for r in fix:
+        by_tf.setdefault(r[1], []).append(r)
+    for tf, g in by_tf.items():
+        tf_ms = TF_MIN[tf] * 60000
+        t0 = min(r[5] for r in g)
+        ng = int((max(r[5] for r in g) - t0) // tf_ms) + 2
+        Lc, Sc = [0] * ng, [0] * ng
+        cl = {}
+        for r in g:
+            k = int((r[5] - t0) // tf_ms)
+            cl[(r[5], r[4])] = cl.get((r[5], r[4]), set())
+            cl[(r[5], r[4])].add(r[2])
+            if r[4] == "LONG":
+                Lc[k] += 1
+            else:
+                Sc[k] += 1
+        pl, ps = [0], [0]
+        for k in range(ng):
+            pl.append(pl[-1] + Lc[k])
+            ps.append(ps[-1] + Sc[k])
+        N = min(48, max(6, int(round(1440.0 / TF_MIN[tf]))))
+        for r in g:
+            k = int((r[5] - t0) // tf_ms)
+            lo = max(0, k - N)
+            L_, S_ = pl[k] - pl[lo], ps[k] - ps[lo]
+            sg = 1.0 if r[4] == "LONG" else -1.0
+            r[20]["breadth"] = sg * (L_ - S_) / float(L_ + S_) if (L_ + S_) >= 5 else NAN
+            r[20]["cluster"] = float(len(cl[(r[5], r[4])]))
+
+
+def _period_fn(fix_rows):
+    bounds = {}
+    for tf in {r[1] for r in fix_rows}:
+        ts = [r[5] for r in fix_rows if r[1] == tf]
+        a, b = min(ts), max(ts)
+        bounds[tf] = (a + SPLIT_DEV * (b - a), a + SPLIT_VAL * (b - a))
+
+    def per(r):
+        b1, b2 = bounds[r[1]]
+        return 0 if r[5] < b1 else (1 if r[5] < b2 else 2)
+    return per
+
+
+def dd_stats(rows):
+    eq = peak = dd = 0.0
+    for r in sorted((x for x in rows if x[12] != "OPEN"), key=lambda x: x[5]):
+        eq += r[16]
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    return eq, dd
+
+
+def _pf(rows):
+    st = bt_stats(rows)
+    if not st:
+        return None
+    eq, dd = dd_stats(rows)
+    st["dd"] = dd
+    st["sumR"] = eq
+    return st
+
+
+def _rule_text(rule):
+    return "%s %s %.3g" % (rule["feat"], ">=" if rule["dir"] == "ge" else "<", rule["thr"])
+
+
+def _rule_keep(r, rule):
+    x = r[20].get(rule["feat"], NAN) if r[20] else NAN
+    if x != x:
+        return False
+    return x >= rule["thr"] if rule["dir"] == "ge" else x < rule["thr"]
+
+
+def _mean11(rows):
+    return sum(r[18] for r in rows) / len(rows) if rows else NAN
+
+
+def scan_rules(dev, val, label=""):
+    """Single-feature threshold rules chosen on DEV only, then required to hold on VALIDATION. Returns validated rules."""
+    from bisect import bisect_left
+    if len(dev) < 2 * SCAN_MIN_N or not val:
+        return []
+    base_dev, base_val = _mean11(dev), _mean11(val)
+    out = []
+    for f in FEATURES:
+        pairs = [(r[20][f], r[18]) for r in dev if r[20] and r[20].get(f, NAN) == r[20].get(f, NAN)]
+        n = len(pairs)
+        if n < 2 * SCAN_MIN_N:
+            continue
+        pairs.sort(key=lambda p: p[0])
+        vals = [p[0] for p in pairs]
+        pref = [0.0]
+        for p in pairs:
+            pref.append(pref[-1] + p[1])
+        tot = pref[-1]
+        mean_f = tot / n                                   # baseline on the rows that have this feature
+        best = None
+        for q in (0.15, 0.25, 0.35, 0.5, 0.65, 0.75, 0.85):
+            k = int(q * n)
+            if k <= 0 or k >= n:
+                continue
+            thr = vals[k]
+            j = bisect_left(vals, thr)
+            for d, kn, ks in (("ge", n - j, tot - pref[j]), ("lt", j, pref[j])):
+                if kn < max(SCAN_MIN_N, SCAN_MIN_KEEP * n):
+                    continue
+                gain = ks / kn - mean_f
+                if best is None or gain > best["dev_gain"]:
+                    best = {"feat": f, "dir": d, "thr": thr, "dev_n": kn, "dev_avg": ks / kn, "dev_gain": ks / kn - base_dev}
+        if not best or best["dev_gain"] < SCAN_DEV_GAIN:
+            continue
+        kept = [r for r in val if _rule_keep(r, best)]
+        if len(kept) < SCAN_VAL_MIN_N:
+            continue
+        va = _mean11(kept)
+        sd = math.sqrt(sum((r[18] - va) ** 2 for r in kept) / max(1, len(kept) - 1))
+        z = (va - base_val) / (sd / math.sqrt(len(kept)) + 1e-9)     # how many standard errors the validation gain is worth
+        best["val_n"], best["val_avg"], best["val_gain"] = len(kept), va, va - base_val
+        if best["val_gain"] >= SCAN_VAL_GAIN and va > 0 and z >= SCAN_VAL_Z:
+            out.append(best)
+    out.sort(key=lambda r: -min(r["dev_gain"], r["val_gain"]))
+    return out
+
+
+def _grp_line(label, rows_by_p):
+    parts = []
+    for p, nm in ((0, "dev"), (1, "val"), (2, "TEST")):
+        st = bt_stats(rows_by_p[p])
+        parts.append("%s n=%d %.0f%% %+.2fR" % (nm, st["n"], st["wr11"], st["avg11"]) if st else "%s -" % nm)
+    allr = rows_by_p[0] + rows_by_p[1] + rows_by_p[2]
+    st = _pf(allr)
+    dd = ("| mgd %+.2fR sum %+.0fR maxDD %.0fR" % (st["avgm"], st["sumR"], st["dd"])) if st else ""
+    return "  %-26s %s %s" % (label, " | ".join(parts), dd)
+
+
+def _period_stats_line(title, rows_by_p):
+    parts = []
+    for p, nm in ((0, "dev"), (1, "val"), (2, "TEST")):
+        st = _pf(rows_by_p[p])
+        parts.append(("%s n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR sum %+.0fR DD %.0fR" % (nm, st["n"], st["wr11"], st["avg11"], st["avgm"], st["sumR"], st["dd"])) if st else "%s -" % nm)
+    return "  %-22s %s" % (title, " | ".join(parts))
+
+
+def load_baseline():
+    try:
+        with open(BT_BASELINE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def research_sections(trades):
+    full, short = [], []
+    fix = [r for r in trades if r[0] == "FIX" and r[20] is not None and r[12] != "OPEN"]
+    if not fix:
+        return full, short
+    per = _period_fn(fix)
+    tfs = [tf for tf in BT_TF_ORDER if any(r[1] == tf for r in fix)]
+    # ---- locked baseline comparison -------------------------------------------------
+    base = load_baseline()
+    if base:
+        full.append("LOCKED BASELINE (run %s, entry-fix, no fees) vs THIS RUN (same engines, same entry model)" % base.get("_meta", {}).get("date", "?"))
+        for tf in tfs:
+            b = base.get(tf)
+            if not b:
+                full.append("  %-4s no locked baseline for this timeframe (this run becomes its baseline)" % tf_label(tf))
+                continue
+            for e in range(3):
+                bb = b.get(ENG_NAMES[e])
+                st = bt_stats([r for r in fix if r[1] == tf and r[3] == e])
+                if bb and st:
+                    full.append("  %-4s %-9s locked n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR | now n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR | diff %+.2fR" % (
+                        tf_label(tf), ENG_NAMES[e], bb["n"], bb["wr11"], bb["avg11"], bb["avgm"], st["n"], st["wr11"], st["avg11"], st["avgm"], st["avg11"] - bb["avg11"]))
+        full.append("")
+    # ---- per frame engine record ------------------------------------------------------
+    full.append("ENGINE RECORD PER TIMEFRAME (FIX entry) | periods by time: dev %d%% | validation %d%% | TEST last %d%% (untouched until the final setup)" % (
+        SPLIT_DEV * 100, (SPLIT_VAL - SPLIT_DEV) * 100, (1 - SPLIT_VAL) * 100))
+    grp = {}
+    for r in fix:
+        grp.setdefault((r[1], r[3], r[4]), {0: [], 1: [], 2: []})[per(r)].append(r)
+    for tf in tfs:
+        full.append(" %s" % tf_label(tf))
+        for e in range(3):
+            for sd in ("LONG", "SHORT"):
+                g = grp.get((tf, e, sd))
+                if g:
+                    full.append(_grp_line("%s %s" % (ENG_NAMES[e], sd), g))
+    full.append("")
+    # ---- filter scan ------------------------------------------------------------------
+    full.append("FILTER SCAN (rule chosen on DEV, must also win on VALIDATION; 1:1 avg R gain vs all signals of the same group)")
+    pooled = {}
+    for (tf, e, sd), g in grp.items():
+        pg = pooled.setdefault((e, sd), {0: [], 1: [], 2: []})
+        for p in (0, 1, 2):
+            pg[p] += g[p]
+    rules_pooled, rules_tf = {}, {}
+    for (e, sd), g in sorted(pooled.items()):
+        rs = scan_rules(g[0], g[1])
+        rules_pooled[(e, sd)] = rs
+        full.append(" POOLED all timeframes | %s %s | dev base %+.2fR n=%d | val base %+.2fR n=%d | validated rules: %d" % (
+            ENG_NAMES[e], sd, _mean11(g[0]), len(g[0]), _mean11(g[1]), len(g[1]), len(rs)))
+        for rl in rs[:3]:
+            full.append("    %-34s dev %+.2fR (n=%d, gain %+.2f) | val %+.2fR (n=%d, gain %+.2f)" % (
+                _rule_text(rl), rl["dev_avg"], rl["dev_n"], rl["dev_gain"], rl["val_avg"], rl["val_n"], rl["val_gain"]))
+    for (tf, e, sd), g in sorted(grp.items(), key=lambda kv: (BT_TF_ORDER.index(kv[0][0]), kv[0][1], kv[0][2])):
+        rs = scan_rules(g[0], g[1])
+        rules_tf[(tf, e, sd)] = rs
+        if rs:
+            full.append(" %s %s %s | dev base %+.2fR n=%d | val base %+.2fR n=%d" % (tf_label(tf), ENG_NAMES[e], sd, _mean11(g[0]), len(g[0]), _mean11(g[1]), len(g[1])))
+            for rl in rs[:2]:
+                full.append("    %-34s dev %+.2fR (n=%d, gain %+.2f) | val %+.2fR (n=%d, gain %+.2f)" % (
+                    _rule_text(rl), rl["dev_avg"], rl["dev_n"], rl["dev_gain"], rl["val_avg"], rl["val_n"], rl["val_gain"]))
+    full.append("")
+    # ---- setup (portfolio) --------------------------------------------------------------
+    chosen = []
+    for (tf, e, sd), g in sorted(grp.items(), key=lambda kv: (BT_TF_ORDER.index(kv[0][0]), kv[0][1], kv[0][2])):
+        options = [None] + rules_tf.get((tf, e, sd), [])[:3] + rules_pooled.get((e, sd), [])[:3]
+        best = None
+        for rl in options:
+            dv = g[0] if rl is None else [r for r in g[0] if _rule_keep(r, rl)]
+            vl = g[1] if rl is None else [r for r in g[1] if _rule_keep(r, rl)]
+            if len(dv) < SCAN_MIN_N or len(vl) < SCAN_VAL_MIN_N:
+                continue
+            da, va = _mean11(dv), _mean11(vl)
+            sdv = math.sqrt(sum((r[18] - va) ** 2 for r in vl) / max(1, len(vl) - 1))
+            if da < PORT_DEV_MIN or va < PORT_VAL_MIN or va * math.sqrt(len(vl)) / (sdv + 1e-9) < 1.64:
+                continue                     # also: validation average must be > 0 by at least 1.64 standard errors
+            score = min(da, va)
+            if best is None or score > best[0]:
+                best = (score, rl)
+        if best:
+            chosen.append(((tf, e, sd), best[1]))
+    full.append("SETUP BUILT FROM DEV+VALIDATION ONLY (group must be >= %+.2fR on dev, >= %+.2fR and statistically > 0 on validation, with its best rule if any)" % (PORT_DEV_MIN, PORT_VAL_MIN))
+    short.append("SETUP (chosen on dev+validation, TEST = untouched last %d%%)" % ((1 - SPLIT_VAL) * 100))
+    if not chosen:
+        full.append("  no engine/timeframe/side group passed both dev and validation - no setup can be recommended from this data")
+        short.append("  no group passed dev+validation")
+    else:
+        for (tf, e, sd), rl in chosen:
+            ln = "  %-4s %-9s %-5s rule: %s" % (tf_label(tf), ENG_NAMES[e], sd, _rule_text(rl) if rl else "none (base engine signal)")
+            full.append(ln)
+            short.append(ln)
+        sel = {"dev": [], "val": [], "test": []}
+        allb = {"dev": [], "val": [], "test": []}
+        nm = ("dev", "val", "test")
+        for (tf, e, sd), rl in chosen:
+            g = grp[(tf, e, sd)]
+            for p in (0, 1, 2):
+                sel[nm[p]] += g[p] if rl is None else [r for r in g[p] if _rule_keep(r, rl)]
+        tf_set = {k[0] for k, _ in chosen}
+        for r in fix:
+            allb[nm[per(r)]].append(r)
+        full.append(" RESULT of the setup vs ALL signals of the bot (same dates, same entry model):")
+        short.append(" RESULT (setup vs all bot signals):")
+        for p in nm:
+            a, b = _pf(sel[p]), _pf(allb[p])
+            if a and b:
+                ln = "  %-4s setup n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR sum %+.0fR DD %.0fR | all n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR sum %+.0fR DD %.0fR | gain %+.2fR/signal" % (
+                    p.upper() if p == "test" else p, a["n"], a["wr11"], a["avg11"], a["avgm"], a["sumR"], a["dd"],
+                    b["n"], b["wr11"], b["avg11"], b["avgm"], b["sumR"], b["dd"], a["avg11"] - b["avg11"])
+                full.append(ln)
+                short.append(ln)
+        full.append("  NOTE: only the TEST line is an honest estimate. If it is much worse than dev/val, the setup was overfitted - do not trade it.")
+    full.append("")
+    return full, short
 
 
 def bt_report(trades, counters, ncoins, fetch_summary=None):
@@ -2176,24 +2552,34 @@ def bt_report(trades, counters, ncoins, fetch_summary=None):
         return lines
     rk1 = _rank(lambda r: "%s %s" % (ENG_NAMES[r[3]], tf_label(r[1])), "RANKING FIX - engine x timeframe (by 1:1 avg R, n>=50)")
     rk2 = _rank(lambda r: "%s %s %s" % (ENG_NAMES[r[3]], tf_label(r[1]), r[4]), "RANKING FIX - engine x timeframe x side (by 1:1 avg R, n>=50)")
-    full += rk1 + [""] + rk2
-    short += rk1
+    full += rk1 + [""] + rk2 + [""]
+    short += rk1 + [""]
+    rf, rs_ = research_sections(trades)
+    full += rf
+    short += rs_
     return full, short
 
 
 def bt_write_csv(trades, path):
     import csv
-    head = ["model", "tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price",
-            "class", "stage", "exit_utc", "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "moved_R"]
+    fix = [r for r in trades if r[0] == "FIX" and r[20] is not None]
+    per = _period_fn(fix) if fix else None
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "class", "stage", "exit_utc",
+            "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
+
+    def fmt(x):
+        return ("%.6g" % x) if isinstance(x, float) else x
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(head)
-        for r in trades:
-            row = list(r)
-            row[3] = ENG_NAMES[r[3]]
-            for k in (5, 14):
-                row[k] = datetime.fromtimestamp(r[k] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
-            w.writerow(row)
+        for r in fix:
+            ft = r[20]
+            row = [r[1], r[2], ENG_NAMES[r[3]], r[4],
+                   datetime.fromtimestamp(r[5] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                   r[6], r[7], r[8], r[9], r[10], r[12], r[13],
+                   datetime.fromtimestamp(r[14] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                   r[15], r[16], r[17], r[18], ("dev", "val", "test")[per(r)]] + [ft.get(k, NAN) for k in FEATURES + FEAT_LOG_ONLY]
+            w.writerow([fmt(x) for x in row])
 
 
 def run_backtest():
@@ -2230,6 +2616,18 @@ def run_backtest():
     fu_tf = {}
     fu_info = {}
     needed_subs = sorted({s for tf in BT_TFS for s in LTF_MOM_MAP.get(tf, ())}) if BT_LTF_CONFIRM else []
+    btc_by_tf = {}
+    btc_sym = next((x for x in syms if str(syms[x]["name"]).upper().startswith("BTCUSDT")), None)
+    if btc_sym:
+        for tf in BT_TFS:
+            try:
+                br = fetch_hist(btc_sym, tf, BT_CAPS[tf], now_ts)
+                if len(br) > 250:
+                    bc = [float(x[4]) for x in br]
+                    btc_by_tf[tf] = {"t": [int(x[0]) for x in br], "c": bc, "ema": ema(bc, 200)}
+            except Exception as err:
+                print("BTC context for %s failed: %s" % (tf, err))
+    print("BTC regime context: %s" % (",".join(btc_by_tf) or "none (btc features will be empty)"))
 
     def harvest(block):
         for fu in list(pending):
@@ -2262,7 +2660,7 @@ def run_backtest():
                     fetch_summary[tf]["short"] += 1
                     continue
                 fetch_summary[tf]["jobs"] += 1
-                fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf, sub_map))
+                fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf, sub_map, btc_by_tf.get(tf)))
                 fu_tf[fu] = tf
                 fu_info[fu] = (sym, tf)
                 pending.append(fu)
@@ -2279,6 +2677,7 @@ def run_backtest():
         fs = fetch_summary[tf]
         print("  %s data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
               (tf_label(tf), fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
+    bt_post_features(trades)
     lines, tg_lines = bt_report(trades, counters, len(coins), fetch_summary)
     text = "\n".join(lines)
     print("\n" + text)
