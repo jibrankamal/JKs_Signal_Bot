@@ -2473,6 +2473,78 @@ def research_sections(trades):
     return full, short
 
 
+# ============================================================
+# BASE REPORT: PINE vs BOT (entry difference -> engine performance -> long/short ratio -> engine x side matrix)
+# ============================================================
+PVB_NOMINAL_R, PVB_NOMINAL_WR = 0.03, 2.0      # entry difference is "nominal" when avg 1:1 R differs <= 0.03R and win-rate <= 2 points
+
+
+def _cell(st):
+    if not st:
+        return "-"
+    return "n=%d %.0f%% %+.2fR mgd %+.2fR DD %.0fR" % (st["n"], st["wr11"], st["avg11"], st["avgm"], st["dd"])
+
+
+def pine_vs_bot_sections(trades):
+    P = [r for r in trades if r[0] == "PINE" and r[12] != "OPEN"]
+    B = [r for r in trades if r[0] == "FIX" and r[12] != "OPEN"]
+    tfs = [tf for tf in BT_TF_ORDER if any(r[1] == tf for r in B)]
+    full, short = [], []
+
+    def sel(rows, tf, e=None, sd=None):
+        return [r for r in rows if r[1] == tf and (e is None or r[3] == e) and (sd is None or r[4] == sd)]
+    full.append("######## BASE: PINE vs BOT  (read this first, every decision starts here) ########")
+    full.append("PINE = indicator exactly as written (entry = previous candle close). BOT = what can really be filled from the alert (entry = signal-candle close, SL/TP re-anchored). Same coins, same candles, no fees.")
+    full.append("")
+    h1 = "1) ENTRY: Pine entry vs bot entry. gap = R the price had already travelled from Pine EN to the alert price (+ = bot enters later than Pine, - = bot enters at a better price)."
+    h1b = "   Verdict NOMINAL if |avg 1:1 R diff| <= %.2fR and |win-rate diff| <= %.0f pts, otherwise ENTRY FIX REQUIRED." % (PVB_NOMINAL_R, PVB_NOMINAL_WR)
+    s1 = [h1, h1b]
+    for tf in tfs:
+        for e in range(3):
+            p, b = sel(P, tf, e), sel(B, tf, e)
+            sp, sb = bt_stats(p), bt_stats(b)
+            if not sp or not sb:
+                continue
+            gaps = [r[19] for r in p]
+            gp = [abs(r[11] - r[6]) / r[6] * 100.0 for r in p if r[6]]
+            dwr, dav = sb["wr11"] - sp["wr11"], sb["avg11"] - sp["avg11"]
+            verdict = "NOMINAL" if (abs(dav) <= PVB_NOMINAL_R and abs(dwr) <= PVB_NOMINAL_WR) else "FIX REQUIRED"
+            s1.append("   %-4s %-9s gap median %+.2fR mean %+.2fR, >0.25R in %.0f%% of signals, %.2f%% of price | 1:1 WR %.0f%% -> %.0f%% (%+.0f) | avg R %+.2f -> %+.2f (%+.2f) | %s" % (
+                tf_label(tf), ENG_NAMES[e], _med(gaps), sum(gaps) / len(gaps), 100.0 * sum(1 for g in gaps if abs(g) > 0.25) / len(gaps),
+                sum(gp) / max(1, len(gp)), sp["wr11"], sb["wr11"], dwr, sp["avg11"], sb["avg11"], dav, verdict))
+    full += s1 + [""]
+    short += s1 + [""]
+    s2 = ["2) ENGINE PERFORMANCE per timeframe (1:1 win-rate, avg 1:1 R, managed R, max drawdown in R)"]
+    for tf in tfs:
+        for e in range(3):
+            sp, sb = _pf(sel(P, tf, e)), _pf(sel(B, tf, e))
+            if sp or sb:
+                s2.append("   %-4s %-9s PINE %s | BOT %s" % (tf_label(tf), ENG_NAMES[e], _cell(sp), _cell(sb)))
+    full += s2 + [""]
+    s3 = ["3) LONG / SHORT RATIO per timeframe (signals sent)"]
+    for tf in tfs:
+        for e in range(3):
+            out = []
+            for nm, rows in (("PINE", P), ("BOT", B)):
+                g = sel(rows, tf, e)
+                lo = sum(1 for r in g if r[4] == "LONG")
+                out.append("%s long %d / short %d (%.0f%% long)" % (nm, lo, len(g) - lo, 100.0 * lo / len(g) if g else 0))
+            s3.append("   %-4s %-9s %s" % (tf_label(tf), ENG_NAMES[e], " | ".join(out)))
+    full += s3 + [""]
+    short += s3 + [""]
+    s4 = ["4) WHERE EACH ENGINE IS PROFITABLE: timeframe x engine x direction (Pine vs Bot)"]
+    for tf in tfs:
+        for e in range(3):
+            for sd in ("LONG", "SHORT"):
+                sp, sb = _pf(sel(P, tf, e, sd)), _pf(sel(B, tf, e, sd))
+                if sp or sb:
+                    s4.append("   %-4s %-9s %-5s PINE %s | BOT %s%s" % (
+                        tf_label(tf), ENG_NAMES[e], sd, _cell(sp), _cell(sb),
+                        (" | diff %+.2fR" % (sb["avg11"] - sp["avg11"])) if (sp and sb) else ""))
+    full += s4 + [""]
+    return full, short
+
+
 def bt_report(trades, counters, ncoins, fetch_summary=None):
     full = [
         "BACKTEST - ENTRY FIX STUDY | MEXC | %d coins | NO fees / NO slippage | LTF_CONFIRM=%s" % (ncoins, "ON" if BT_LTF_CONFIRM else "OFF"),
@@ -2557,26 +2629,30 @@ def bt_report(trades, counters, ncoins, fetch_summary=None):
     rf, rs_ = research_sections(trades)
     full += rf
     short += rs_
+    pv_full, pv_short = pine_vs_bot_sections(trades)
+    full[7:7] = pv_full                      # the Pine vs Bot base always comes first, right after the header
+    short[6:6] = pv_short
     return full, short
 
 
 def bt_write_csv(trades, path):
     import csv
-    fix = [r for r in trades if r[0] == "FIX" and r[20] is not None]
-    per = _period_fn(fix) if fix else None
-    head = ["tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "class", "stage", "exit_utc",
-            "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
+    rows = [r for r in trades if r[12] != "OPEN" or r[0] == "FIX"]
+    fixr = [r for r in rows if r[0] == "FIX"]
+    per = _period_fn(fixr) if fixr else None      # same time cut-offs as the report (computed on the bot rows)
+    head = ["model", "tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "class", "stage",
+            "exit_utc", "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
 
     def fmt(x):
         return ("%.6g" % x) if isinstance(x, float) else x
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(head)
-        for r in fix:
-            ft = r[20]
-            row = [r[1], r[2], ENG_NAMES[r[3]], r[4],
+        for r in rows:
+            ft = r[20] or {}
+            row = [r[0], r[1], r[2], ENG_NAMES[r[3]], r[4],
                    datetime.fromtimestamp(r[5] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
-                   r[6], r[7], r[8], r[9], r[10], r[12], r[13],
+                   r[6], r[7], r[8], r[9], r[10], r[11], r[19], r[12], r[13],
                    datetime.fromtimestamp(r[14] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
                    r[15], r[16], r[17], r[18], ("dev", "val", "test")[per(r)]] + [ft.get(k, NAN) for k in FEATURES + FEAT_LOG_ONLY]
             w.writerow([fmt(x) for x in row])
