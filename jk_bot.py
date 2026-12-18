@@ -99,9 +99,10 @@ RR = (1.0, 2.0, 3.0)
 #   "atr": True  -> ATR instance (auto SL by timeframe) + Every-Signal fast slot (Slot C)
 #   "inst": {2: 20.0} -> Instance 2 with a fixed 20% SL ; {3: 25.0} -> Instance 3 with a fixed 25% SL
 TF_PROFILES = {
-    "default": {"atr": True, "inst": {}},          # 15m / 30m / 1h / 4h : ATR instance
-    "1d": {"atr": False, "inst": {2: 20.0}},       # 1D : Instance 2, SL 20%
-    "1w": {"atr": False, "inst": {3: 25.0}},       # 1W : Instance 3, SL 25%
+    "5m": {"atr": True, "inst": {}, "slot_c_sl": None},
+    "default": {"atr": True, "inst": {}, "slot_c_sl": None},  # 15m / 30m / 1h / 2h / 4h: ATR Auto SL
+    "1d": {"atr": False, "inst": {2: 20.0}, "slot_c_sl": 20.0},
+    "1w": {"atr": False, "inst": {3: 25.0}, "slot_c_sl": 25.0},
 }
 WARM_BARS = 60                 # first bars skipped before the trade simulation starts
 MIN_BARS = 100                 # coins with fewer closed candles are skipped
@@ -122,8 +123,8 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jk_state.
 # ============================================================
 
 NAN = float("nan")
-TF_MIN = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080}
-MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "4h": "Hour4", "8h": "Hour8", "1d": "Day1", "1w": "Week1"}
+TF_MIN = {"5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440, "1w": 10080}
+MEXC_INT = {"5m": "Min5", "15m": "Min15", "30m": "Min30", "1h": "Min60", "4h": "Hour4", "1d": "Day1", "1w": "Week1"}
 ENG_NAMES = ["Sniper", "Elite", "Momentum"]
 ENG_ALERT = [ALERT_SNIPER, ALERT_ELITE, ALERT_MOMENTUM]
 PKT = timezone(timedelta(hours=5))
@@ -248,7 +249,7 @@ def align_htf(t, tf_ms, H):
 # ------------------------------------------------------------
 # Signal engines (port of the Pine script)
 # ------------------------------------------------------------
-def compute_engines(D, tfmin):
+def compute_engines(D, tfmin, research=False):
     o, h, l, c, v = D["o"], D["h"], D["l"], D["c"], D["v"]
     n = len(c)
     hEma, hVol, hAvg, hBull, hBear = D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"]
@@ -300,17 +301,34 @@ def compute_engines(D, tfmin):
         outL, outS = [False] * n, [False] * n
         pL = pS = False
         for i in range(n):
-            pLp, pSp = pL, pS
-            if rawL[i] and not pL:
-                pL = True
-            if rawS[i] and not pS:
-                pS = True
-            if pL and c[i] < o[i]:
-                pL = False
-            if pS and c[i] > o[i]:
-                pS = False
-            outL[i] = pLp and not pL
-            outS[i] = pSp and not pS
+            if research:
+                # Research CC: a raw signal gets exactly the NEXT candle to confirm.
+                # LONG needs a bullish next candle; SHORT needs a bearish next candle.
+                # Either way the pending signal expires immediately after that candle.
+                oldL, oldS = pL, pS
+                if oldL:
+                    outL[i] = c[i] > o[i]
+                if oldS:
+                    outS[i] = c[i] < o[i]
+                pL = pS = False
+                if rawL[i]:
+                    pL = True
+                if rawS[i]:
+                    pS = True
+            else:
+                # Preserve the existing live scanner behaviour until live signals are
+                # explicitly brought into scope for a later update.
+                pLp, pSp = pL, pS
+                if rawL[i] and not pL:
+                    pL = True
+                if rawS[i] and not pS:
+                    pS = True
+                if pL and c[i] < o[i]:
+                    pL = False
+                if pS and c[i] > o[i]:
+                    pS = False
+                outL[i] = pLp and not pL
+                outS[i] = pSp and not pS
         return outL, outS
 
     # Sniper raw
@@ -407,34 +425,42 @@ def track(t, is_short, hi, lo):
         t.act = False
 
 
-def runners_for(tf):
-    """-> list of (runner_id, fixed_sl_pct or None). 0 = ATR instance, 1-3 = Instance 1/2/3, 4 = fast Slot C."""
+def runners_for(tf, research=False):
+    """-> list of (runner_id, fixed_sl_pct or None). Research may apply the global TF SL profile to Slot C."""
     prof = TF_PROFILES.get(tf) or TF_PROFILES["default"]
     rs = []
     if prof.get("atr", True):
         rs.append((0, None))
     for k in sorted(prof.get("inst", {})):
         rs.append((k, float(prof["inst"][k])))
-    if prof.get("atr", True) and USE_SEC:
+    if research:
+        if USE_SEC:
+            # Study/Backtest Slot C follows the same TF profile: ATR 5m-4h, fixed 20%/25% on 1D/1W.
+            rs.append((4, prof.get("slot_c_sl")))
+    elif prof.get("atr", True) and USE_SEC:
+        # Preserve the existing live scanner runner set exactly.
         rs.append((4, None))
     return rs
 
 
-def simulate(D, tfmin, tf=None, sim_bars=3000, entry_fix=None):
+def simulate(D, tfmin, tf=None, sim_bars=3000, entry_fix=None, research=False):
     """Returns events: (bar_index, engine, runner, 'LONG'/'SHORT', ep, sl, t1, t2, t3, tp_already_hit, still_active, fixed_sl_pct)"""
     if entry_fix is None:
         entry_fix = ENTRY_FIX
     n = len(D["c"])
-    engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin)
+    engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin, research=research)
     atr = atr_rma(D["h"], D["l"], D["c"], ATR_LEN)
     mult, mn, mx = atr_params(tfmin)
     c, h, l = D["c"], D["h"], D["l"]
-    runners = runners_for(tf)
+    runners = runners_for(tf, research=research)
     start = max(WARM_BARS, n - sim_bars)
     trades = {(e, r, s): Trd() for e in range(3) for r, _ in runners for s in (0, 1)}
     events = []
     for i in range(start, n):
         ep0, atr0 = (c[i], atr[i]) if entry_fix else (c[i - 1], atr[i - 1])
+        global_conflict = (research and BLOCK_OPPOSITE_SAME_TF
+                           and any(ENGINE_ON[e] and engL[e][i] for e in range(3))
+                           and any(ENGINE_ON[e] and engS[e][i] for e in range(3)))
         for e in range(3):
             if not ENGINE_ON[e]:
                 continue
@@ -443,13 +469,17 @@ def simulate(D, tfmin, tf=None, sim_bars=3000, entry_fix=None):
                     continue
                 A, B = trades[(e, r, 0)], trades[(e, r, 1)]
                 if r == 4:
-                    pA, pB = trades[(e, 0, 0)], trades[(e, 0, 1)]
-                    lT = engL[e][i] and not (pA.act and pA.bi == i)
-                    sT = engS[e][i] and not (pB.act and pB.bi == i)
+                    primary_r = next((rid for rid, _ in runners if rid != 4), None)
+                    pA = trades.get((e, primary_r, 0)) if primary_r is not None else None
+                    pB = trades.get((e, primary_r, 1)) if primary_r is not None else None
+                    lT = engL[e][i] and not (pA is not None and pA.act and pA.bi == i)
+                    sT = engS[e][i] and not (pB is not None and pB.act and pB.bi == i)
                     iBull, iBear = fBull[e][i], fBear[e][i]
                 else:
                     lT, sT = engL[e][i], engS[e][i]
                     iBull, iBear = invBull[e][i], invBear[e][i]
+                if global_conflict:
+                    lT = sT = False
                 if USE_SLOT_D:
                     if lT and sT:
                         lT = sT = False
@@ -1384,28 +1414,35 @@ def list_symbols():
 #   1) 1:1 (TP1) + stage breakdown (SL, BE, TP1-TSL/TP2s, TP2-TSL, TP3, FLIP at stages 0/1/2) & weighted R
 #   2) ALERT vs OPEN entry comparison + X gap (entry adjustment delta in R)
 #   3) Close-confirmed vs Next-candle survival vs Combo comparison
-#   4) HTF + LTF price/candle momentum confirmation (1h=15m+5m, 2h=1h+30m, 4h=2h+1h, 1d=12h+4h, 1w=3d+1d)
+#   4) HTF + LTF price/candle momentum confirmation using only supported research timeframes.
 # ------------------------------------------------------------
 STUDY_ENTRY_FIX = os.environ.get("STUDY_ENTRY_FIX", "1") == "1"   # study: entry = price at alert time (fixed) instead of previous close
 STUDY_DAYS = int(os.environ.get("STUDY_DAYS", "14"))
 STUDY_COINS = int(os.environ.get("STUDY_COINS", "12"))
-STUDY_TFS = [x.strip().lower() for x in os.environ.get("STUDY_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
+STUDY_TFS = [x.strip().lower() for x in os.environ.get("STUDY_TFS", "5m,15m,30m,1h,2h,4h,1d,1w").split(",") if x.strip()]
 STUDY_WINDOW = 420
 STUDY_SIM = 300
+# Rules are consecutive 5-minute study snapshots, not timeframe candles.
 STUDY_RULES = {
-    "1h": [1, 2, 3, 4, 6],
-    "2h": [1, 2, 3, 6, 12],
-    "4h": [1, 3, 6, 12, 24],
-    "1d": [1, 3, 6, 12, 24],
-    "1w": [1, 3, 6, 12, 24],
+    "5m": [],
+    "15m": [1, 2, 3],
+    "30m": [1, 2, 3, 4, 6],
+    "1h": [1, 2, 3, 4, 6, 8, 12],
+    "2h": [1, 2, 3, 6, 12, 18, 24],
+    "4h": [1, 3, 6, 12, 24, 36, 48],
+    "1d": [1, 3, 6, 12, 24, 48, 72, 96],
+    "1w": [1, 3, 6, 12, 24, 48, 96, 144],
 }
 
+# Optional lower-timeframe momentum checks; only supported timeframes are used.
 LTF_MOM_MAP = {
+    "15m": ("5m",),
+    "30m": ("15m", "5m"),
     "1h": ("15m", "5m"),
     "2h": ("1h", "30m"),
     "4h": ("2h", "1h"),
-    "1d": ("12h", "4h"),
-    "1w": ("3d", "1d"),
+    "1d": ("4h", "1h"),
+    "1w": ("1d", "4h"),
 }
 
 _SUB_TF_SEC = {
@@ -1415,9 +1452,7 @@ _SUB_TF_SEC = {
     "1h": 3600,
     "2h": 7200,
     "4h": 14400,
-    "12h": 43200,
     "1d": 86400,
-    "3d": 259200,
 }
 
 _SUB_TF_MEXC = {
@@ -1447,40 +1482,6 @@ def fetch_sub_tf_rows(sym, sub_tf, start_s, end_s):
     if sub_tf == "2h":
         h1 = fetch_sub_tf_rows(sym, "1h", start_s - 3600, end_s)
         return _aggregate_1h_to_2h(h1) or []
-    if sub_tf == "12h":
-        h4 = fetch_sub_tf_rows(sym, "4h", start_s - 14400, end_s)
-        if not h4:
-            return []
-        step = 12 * 3600 * 1000
-        out = []
-        for i in range(len(h4) - 2):
-            ts = int(h4[i][0])
-            if (ts // step) * step != ts:
-                continue
-            if int(h4[i + 1][0]) - ts == 14400000 and int(h4[i + 2][0]) - ts == 28800000:
-                out.append([
-                    ts, h4[i][1], max(h4[i][2], h4[i + 1][2], h4[i + 2][2]),
-                    min(h4[i][3], h4[i + 1][3], h4[i + 2][3]), h4[i + 2][4],
-                    h4[i][5] + h4[i + 1][5] + h4[i + 2][5], h4[i][6] + h4[i + 1][6] + h4[i + 2][6],
-                ])
-        return out
-    if sub_tf == "3d":
-        d1 = fetch_sub_tf_rows(sym, "1d", start_s - 86400, end_s)
-        if not d1:
-            return []
-        step = 3 * 86400 * 1000
-        out = []
-        for i in range(len(d1) - 2):
-            ts = int(d1[i][0])
-            if (ts // step) * step != ts:
-                continue
-            if int(d1[i + 1][0]) - ts == 86400000 and int(d1[i + 2][0]) - ts == 172800000:
-                out.append([
-                    ts, d1[i][1], max(d1[i][2], d1[i + 1][2], d1[i + 2][2]),
-                    min(d1[i][3], d1[i + 1][3], d1[i + 2][3]), d1[i + 2][4],
-                    d1[i][5] + d1[i + 1][5] + d1[i + 2][5], d1[i][6] + d1[i + 1][6] + d1[i + 2][6],
-                ])
-        return out
     mi = _SUB_TF_MEXC.get(sub_tf)
     sec = _SUB_TF_SEC.get(sub_tf)
     if not mi or not sec:
@@ -1533,10 +1534,8 @@ def _ltf_combo_confirm(sub_map, tf, t_open_ms, t_close_ms, side):
     pair = LTF_MOM_MAP.get(tf)
     if not pair:
         return True, True
-    s1, s2 = pair
-    c1 = _ltf_bar_momentum(sub_map.get(s1), s1, t_open_ms, t_close_ms, side)
-    c2 = _ltf_bar_momentum(sub_map.get(s2), s2, t_open_ms, t_close_ms, side)
-    vals = [v for v in (c1, c2) if v is not None]
+    vals = [_ltf_bar_momentum(sub_map.get(stf), stf, t_open_ms, t_close_ms, side) for stf in pair]
+    vals = [v for v in vals if v is not None]
     if not vals:
         return False, False
     return all(vals), any(vals)
@@ -1560,7 +1559,8 @@ def study_compute(args):
     nsnap = tf_s // 300
     cur = int(now_ts // tf_s) * tf_s
     ncand = int((cur - period_start) // tf_s)
-    H = build_htf(htf_rows)
+    # Keep the full HTF history so weekly/daily research warm-up has valid 4H EMA/volume context.
+    H = build_htf_full(htf_rows)
     groups = {}
     for r in m5:
         k = int((r[0] // 1000 - period_start) // tf_s)
@@ -1586,7 +1586,7 @@ def study_compute(args):
             lE, lV, lA, lB, lBr = align_htf([t_open], (j + 1) * 300000, H)
             hE[-1], hV[-1], hA[-1], hB[-1], hBr[-1] = lE[0], lV[0], lA[0], lB[0], lBr[0]
             D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = hE, hV, hA, hB, hBr
-            ev = simulate(D, tfmin, tf, STUDY_SIM, STUDY_ENTRY_FIX)
+            ev = simulate(D, tfmin, tf, STUDY_SIM, STUDY_ENTRY_FIX, research=True)
             last_i = len(D["c"]) - 1
             sig = {}
             for e in ev:
@@ -1661,9 +1661,10 @@ def _med(x):
 def study_report(recs, ncoins):
     lines = []
     for tf in STUDY_TFS:
-        pair = LTF_MOM_MAP.get(tf, ("?", "?"))
-        lines.append("STUDY %s (LTF check: %s+%s) | %d coins | %d days | MEXC | scan = every 5 min" % (
-            tf_label(tf), pair[0], pair[1], ncoins, STUDY_DAYS))
+        pair = LTF_MOM_MAP.get(tf, ())
+        pair_label = "+".join(pair) if pair else "none"
+        lines.append("STUDY %s (LTF check: %s) | %d coins | %d days | MEXC | scan = every 5 min" % (
+            tf_label(tf), pair_label, ncoins, STUDY_DAYS))
         tf_min = TF_MIN[tf]
         for e in range(3):
             lines.append("%s" % ENG_NAMES[e])
@@ -1715,6 +1716,8 @@ def run_study():
     print("study coins:", ", ".join(syms[x]["name"] for x in top))
     tasks = []
     starts = {}
+    # Study state replay can span STUDY_SIM candles of the slowest selected TF.
+    study_htf_days = int(math.ceil(STUDY_SIM * max(TF_MIN[tf] for tf in STUDY_TFS) / 1440.0)) + 45
     for tf in STUDY_TFS:
         tf_s = TF_MIN[tf] * 60
         cur = int(now_ts // tf_s) * tf_s
@@ -1722,7 +1725,7 @@ def run_study():
     m5_from = min(starts.values())
     needed_subs = sorted({s for tf in STUDY_TFS for s in LTF_MOM_MAP.get(tf, ())})
     for sym in top:
-        htf = [k for k in (fetch_klines(sym, "4h", 1000) or []) if k[0] + 4 * 3600 * 1000 <= now_ms]
+        htf = fetch_hist(sym, "4h", study_htf_days, now_ts)
         m5 = fetch_m5(sym, m5_from, int(now_ts))
         sub_map = {"5m": m5}
         for s_tf in needed_subs:
@@ -1734,8 +1737,14 @@ def run_study():
             continue
         for tf in STUDY_TFS:
             tf_ms = TF_MIN[tf] * 60000
-            hist = [k for k in (fetch_klines(sym, tf, 1000) or []) if k[0] + tf_ms <= now_ms and k[0] < starts[tf] * 1000]
+            # Fetch enough prehistory for indicators and warm-up on every TF.
+            # 420 bars are retained for study calculations; 300 is the minimum guard.
+            pre_days = math.ceil(max(STUDY_WINDOW, 300) * TF_MIN[tf] / 1440.0) + 3
+            hist_days = max(STUDY_DAYS + pre_days, pre_days)
+            hist_rows = fetch_hist(sym, tf, hist_days, now_ts)
+            hist = [k for k in (hist_rows or []) if k[0] + tf_ms <= now_ms and k[0] < starts[tf] * 1000]
             if len(hist) < 300:
+                print("  %s %s: insufficient MEXC history (%d bars)" % (syms[sym]["name"], tf_label(tf), len(hist)))
                 continue
             tasks.append((sym, tf, hist, m5, htf, starts[tf], now_ts, sub_map))
     print("%d (coin, timeframe) jobs; replaying every 5 minutes of %d days ..." % (len(tasks), STUDY_DAYS))
@@ -1765,9 +1774,8 @@ def run_study():
         tg_send(chunk)
 
 
-BT_TFS = [x.strip().lower() for x in os.environ.get("BT_TFS", "1h,2h,4h,1d,1w").split(",") if x.strip()]
+BT_TFS = [x.strip().lower() for x in os.environ.get("BT_TFS", "5m,15m,30m,1h,2h,4h,1d,1w").split(",") if x.strip()]
 BT_COINS = int(os.environ.get("BT_COINS", "0"))
-BT_FEE_PCT = float(os.environ.get("BT_FEE_PCT", "0.06"))
 BT_CAPS = {"5m": 30, "15m": 90, "30m": 180, "1h": 365, "2h": 730, "4h": 1095, "1d": 1500, "1w": 3650}
 BT_MIN_BARS = 100
 BT_OUT_DIR = os.environ.get("BT_OUT_DIR", ".")
@@ -1813,33 +1821,56 @@ def fetch_hist(sym, tf, days, now_ts):
     return closed
 
 
-def simulate_bt(D, tfmin, tf=None, entry_fix=False):
+def simulate_bt(D, tfmin, tf=None, entry_model="PINE"):
+    """Research-only signal/trade-state replay. Returns (events, blocked_conflicts_by_engine)."""
     n = len(D["c"])
-    engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin)
+    entry_model = str(entry_model).upper()
+    if entry_model not in ("PINE", "FIX", "OPEN"):
+        raise ValueError("Unknown entry model: %s" % entry_model)
+    research = True
+    engL, engS, invBull, invBear, fBull, fBear = compute_engines(D, tfmin, research=research)
     atr = atr_rma(D["h"], D["l"], D["c"], ATR_LEN)
     mult, mn, mx = atr_params(tfmin)
-    c, h, l = D["c"], D["h"], D["l"]
-    runners = runners_for(tf)
-    trades = {(e, r, s): Trd() for e in range(3) for r, _ in runners for s in (0, 1)}
-    cur = {}
-    events = []
-    for i in range(WARM_BARS, n):
-        ep0, atr0 = (c[i], atr[i]) if entry_fix else (c[i - 1], atr[i - 1])
+    c, o, h, l = D["c"], D["o"], D["h"], D["l"]
+    runners = runners_for(tf, research=True)
+    trades = {(e, r, side): Trd() for e in range(3) for r, _ in runners for side in (0, 1)}
+    cur, events = {}, []
+    blocked = [0, 0, 0]
+    start = WARM_BARS
+    stop = n - 1 if entry_model == "OPEN" else n
+    for i in range(start, stop):
+        if entry_model == "PINE":
+            ep0, atr0 = c[i - 1], atr[i - 1]
+        elif entry_model == "FIX":
+            ep0, atr0 = c[i], atr[i]
+        else:
+            ep0, atr0 = o[i + 1], atr[i]
+        global_conflict = (BLOCK_OPPOSITE_SAME_TF
+                           and any(ENGINE_ON[e] and engL[e][i] for e in range(3))
+                           and any(ENGINE_ON[e] and engS[e][i] for e in range(3)))
+        if global_conflict:
+            for e in range(3):
+                if ENGINE_ON[e] and (engL[e][i] or engS[e][i]):
+                    blocked[e] += 1
         for e in range(3):
             if not ENGINE_ON[e]:
                 continue
             for r, fixed in runners:
-                if fixed is None and atr0 != atr0:
+                if fixed is None and (atr0 != atr0 or not math.isfinite(ep0) or ep0 <= 0):
                     continue
                 A, B = trades[(e, r, 0)], trades[(e, r, 1)]
                 if r == 4:
-                    pA, pB = trades[(e, 0, 0)], trades[(e, 0, 1)]
-                    lT = engL[e][i] and not (pA.act and pA.bi == i)
-                    sT = engS[e][i] and not (pB.act and pB.bi == i)
+                    primary_r = next((rid for rid, _ in runners if rid != 4), None)
+                    pA = trades.get((e, primary_r, 0)) if primary_r is not None else None
+                    pB = trades.get((e, primary_r, 1)) if primary_r is not None else None
+                    lT = engL[e][i] and not (pA is not None and pA.act and pA.bi == i)
+                    sT = engS[e][i] and not (pB is not None and pB.act and pB.bi == i)
                     iBull, iBear = fBull[e][i], fBear[e][i]
                 else:
                     lT, sT = engL[e][i], engS[e][i]
                     iBull, iBear = invBull[e][i], invBear[e][i]
+                if global_conflict:
+                    lT = sT = False
                 if USE_SLOT_D:
                     if lT and sT:
                         lT = sT = False
@@ -1867,26 +1898,36 @@ def simulate_bt(D, tfmin, tf=None, entry_fix=False):
                 if not B.act and sT and (not A.act or not USE_GATE[e] or iBear):
                     open_trade(B, True, ep0, atr0, i, mult, mn, mx, fixed)
                     opS = True
-                if not (entry_fix and opL):
+                # PINE includes the signal candle; FIX enters at its close; OPEN enters next candle open.
+                if entry_model == "PINE" or (entry_model == "FIX" and not opL):
                     track(A, False, h[i], l[i])
-                if not (entry_fix and opS):
+                if entry_model == "PINE" or (entry_model == "FIX" and not opS):
                     track(B, True, h[i], l[i])
+                # Existing OPEN trades are tracked from their actual entry candle onward.
+                if entry_model == "OPEN":
+                    if not opL:
+                        track(A, False, h[i], l[i])
+                    if not opS:
+                        track(B, True, h[i], l[i])
                 if opL:
-                    ev = [i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3, A.hit1 or A.hit2, A.act, fixed, None]
+                    ev = [i, e, r, "LONG", A.ep, A.sl, A.t1, A.t2, A.t3,
+                          (A.hit1 or A.hit2) if entry_model != "OPEN" else False,
+                          A.act, fixed, None]
                     cur[(e, r, 0)] = ev
                     events.append(ev)
                 if opS:
-                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3, B.hit1 or B.hit2, B.act, fixed, None]
+                    ev = [i, e, r, "SHORT", B.ep, B.sl, B.t1, B.t2, B.t3,
+                          (B.hit1 or B.hit2) if entry_model != "OPEN" else False,
+                          B.act, fixed, None]
                     cur[(e, r, 1)] = ev
                     events.append(ev)
-    return events
-
+    return events, blocked
 
 def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy, fix=False):
     h, l, c = D["h"], D["l"], D["c"]
     n = len(c)
     long_ = side == "LONG"
-    # fixed model: the flip is only known at the CLOSE of the opposite-signal candle, so that candle still counts and the exit is its close
+    # FIX/OPEN models know the flip at the opposite-signal candle close, so that candle still counts.
     horizon = (min(kill if fix else kill - 1, n - 1)) if kill is not None else n - 1
     risk = abs(entry - sl0)
     if risk < 1e-12 * max(1.0, abs(entry)):
@@ -1940,7 +1981,7 @@ def trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, entry, kill, policy, fix=Fal
         return "FLIP", stage, horizon, R(px), thirds(stage, px, "FLIP")
     return "OPEN", stage, n - 1, 0.0, 0.0
 
-BT_MODELS = ("PINE", "FIX")
+BT_MODELS = ("PINE", "FIX", "OPEN")
 # row layout (one row = one signal the bot would send):
 #  0 model | 1 tf | 2 coin | 3 engine | 4 side | 5 candle_open_ms | 6 EN | 7 SL | 8 TP1 | 9 TP2 | 10 TP3 | 11 alert_price
 #  12 class (SL/BE/TP2s/TP3/FLIP/OPEN) | 13 stage (0 pre-TP1, 1 TP1 hit, 2 TP2 hit, 3 TP3) | 14 exit_ms | 15 bars_held
@@ -1952,9 +1993,12 @@ def _inc(cnt, key, k=1):
 
 
 def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
-    fix = model == "FIX"
+    fix = model in ("FIX", "OPEN")
     tf_ms = tfmin * 60000
-    events = simulate_bt(D, tfmin, tf, fix)
+    events, blocked = simulate_bt(D, tfmin, tf, model)
+    for e, nblocked in enumerate(blocked):
+        if nblocked:
+            _inc(cnt, "%s|%d|conflict" % (model, e), nblocked)
     by_bar = {}
     for ev in events:
         by_bar.setdefault(ev[0], []).append(ev)
@@ -2015,7 +2059,7 @@ def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
             _inc(cnt, "%s|%d|sent" % (model, e[1]))
             out.append((model, tf, name, e[1], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
                         cls, stage, t[j], j - i, R, sc[3], r11, moved,
-                        (_features(ctx, i, side, t[i]) if (ctx is not None and fix) else None)))
+                        (_features(ctx, i, side, t[i]) if (ctx is not None and model == "FIX") else None)))
     return out
 
 
@@ -2473,127 +2517,56 @@ def research_sections(trades):
     return full, short
 
 
-# ============================================================
-# BASE REPORT: PINE vs BOT (entry difference -> engine performance -> long/short ratio -> engine x side matrix)
-# ============================================================
-PVB_NOMINAL_R, PVB_NOMINAL_WR = 0.03, 2.0      # entry difference is "nominal" when avg 1:1 R differs <= 0.03R and win-rate <= 2 points
-
-
-def _cell(st):
-    if not st:
-        return "-"
-    return "n=%d %.0f%% %+.2fR mgd %+.2fR DD %.0fR" % (st["n"], st["wr11"], st["avg11"], st["avgm"], st["dd"])
-
-
-def pine_vs_bot_sections(trades):
-    P = [r for r in trades if r[0] == "PINE" and r[12] != "OPEN"]
-    B = [r for r in trades if r[0] == "FIX" and r[12] != "OPEN"]
-    tfs = [tf for tf in BT_TF_ORDER if any(r[1] == tf for r in B)]
-    full, short = [], []
-
-    def sel(rows, tf, e=None, sd=None):
-        return [r for r in rows if r[1] == tf and (e is None or r[3] == e) and (sd is None or r[4] == sd)]
-    full.append("######## BASE: PINE vs BOT  (read this first, every decision starts here) ########")
-    full.append("PINE = indicator exactly as written (entry = previous candle close). BOT = what can really be filled from the alert (entry = signal-candle close, SL/TP re-anchored). Same coins, same candles, no fees.")
-    full.append("")
-    h1 = "1) ENTRY: Pine entry vs bot entry. gap = R the price had already travelled from Pine EN to the alert price (+ = bot enters later than Pine, - = bot enters at a better price)."
-    h1b = "   Verdict NOMINAL if |avg 1:1 R diff| <= %.2fR and |win-rate diff| <= %.0f pts, otherwise ENTRY FIX REQUIRED." % (PVB_NOMINAL_R, PVB_NOMINAL_WR)
-    s1 = [h1, h1b]
-    for tf in tfs:
-        for e in range(3):
-            p, b = sel(P, tf, e), sel(B, tf, e)
-            sp, sb = bt_stats(p), bt_stats(b)
-            if not sp or not sb:
-                continue
-            gaps = [r[19] for r in p]
-            gp = [abs(r[11] - r[6]) / r[6] * 100.0 for r in p if r[6]]
-            dwr, dav = sb["wr11"] - sp["wr11"], sb["avg11"] - sp["avg11"]
-            verdict = "NOMINAL" if (abs(dav) <= PVB_NOMINAL_R and abs(dwr) <= PVB_NOMINAL_WR) else "FIX REQUIRED"
-            s1.append("   %-4s %-9s gap median %+.2fR mean %+.2fR, >0.25R in %.0f%% of signals, %.2f%% of price | 1:1 WR %.0f%% -> %.0f%% (%+.0f) | avg R %+.2f -> %+.2f (%+.2f) | %s" % (
-                tf_label(tf), ENG_NAMES[e], _med(gaps), sum(gaps) / len(gaps), 100.0 * sum(1 for g in gaps if abs(g) > 0.25) / len(gaps),
-                sum(gp) / max(1, len(gp)), sp["wr11"], sb["wr11"], dwr, sp["avg11"], sb["avg11"], dav, verdict))
-    full += s1 + [""]
-    short += s1 + [""]
-    s2 = ["2) ENGINE PERFORMANCE per timeframe (1:1 win-rate, avg 1:1 R, managed R, max drawdown in R)"]
-    for tf in tfs:
-        for e in range(3):
-            sp, sb = _pf(sel(P, tf, e)), _pf(sel(B, tf, e))
-            if sp or sb:
-                s2.append("   %-4s %-9s PINE %s | BOT %s" % (tf_label(tf), ENG_NAMES[e], _cell(sp), _cell(sb)))
-    full += s2 + [""]
-    s3 = ["3) LONG / SHORT RATIO per timeframe (signals sent)"]
-    for tf in tfs:
-        for e in range(3):
-            out = []
-            for nm, rows in (("PINE", P), ("BOT", B)):
-                g = sel(rows, tf, e)
-                lo = sum(1 for r in g if r[4] == "LONG")
-                out.append("%s long %d / short %d (%.0f%% long)" % (nm, lo, len(g) - lo, 100.0 * lo / len(g) if g else 0))
-            s3.append("   %-4s %-9s %s" % (tf_label(tf), ENG_NAMES[e], " | ".join(out)))
-    full += s3 + [""]
-    short += s3 + [""]
-    s4 = ["4) WHERE EACH ENGINE IS PROFITABLE: timeframe x engine x direction (Pine vs Bot)"]
-    for tf in tfs:
-        for e in range(3):
-            for sd in ("LONG", "SHORT"):
-                sp, sb = _pf(sel(P, tf, e, sd)), _pf(sel(B, tf, e, sd))
-                if sp or sb:
-                    s4.append("   %-4s %-9s %-5s PINE %s | BOT %s%s" % (
-                        tf_label(tf), ENG_NAMES[e], sd, _cell(sp), _cell(sb),
-                        (" | diff %+.2fR" % (sb["avg11"] - sp["avg11"])) if (sp and sb) else ""))
-    full += s4 + [""]
-    return full, short
-
-
 def bt_report(trades, counters, ncoins, fetch_summary=None):
     full = [
-        "BACKTEST - ENTRY FIX STUDY | MEXC | %d coins | NO fees / NO slippage | LTF_CONFIRM=%s" % (ncoins, "ON" if BT_LTF_CONFIRM else "OFF"),
-        "PINE = old behaviour (entry = previous candle close, signal candle checked for TP/SL, flip exit at previous close).",
-        "FIX  = entry/ATR/SL/TP anchored on the SIGNAL candle close, signal candle cannot hit TP/SL, flip exit at the opposite-signal candle close.",
+        "BACKTEST - ENTRY MODEL COMPARISON | MEXC | %d coins | NO fees / NO slippage | LTF_CONFIRM=%s" % (ncoins, "ON" if BT_LTF_CONFIRM else "OFF"),
+        "PINE = previous candle close entry; signal candle is checked for TP/SL (reference model).",
+        "FIX = signal candle close entry; signal candle cannot hit TP/SL.",
+        "OPEN = next candle OPEN entry; ATR is fixed at signal-candle close; outcomes start on the entry candle.",
         "Only signals the bot would send (after opposite-block / dedupe / stale rules). One engine's continuation signals while its trade is open are not signals.",
         "Outcome classes (% of signals): SL = stopped before TP1 | flip before TP1 | reach TP1 = the 1:1 target = trail-BE (stopped at entry) + trail-TP2 (stopped at TP1 after TP2) + TP3 + flip after TP1.",
         "1:1 win-rate = TP1 / (TP1 + SL) ; 1:1 avg R = +1 TP1 first, -1 SL first, exit price R if flipped first. managed R = real script management (BE trail, TP2/TP3, flip).",
         "",
     ]
-    short = list(full[:3]) + [full[4], full[5], ""]
+    short = list(full[:4]) + [full[4], full[5], ""]
     fix_rows_all = [r for r in trades if r[0] == "FIX"]
     for tf in BT_TFS:
         trs = [r for r in trades if r[1] == tf]
-        if not trs:
-            continue
-        span = " | %s to %s" % (datetime.fromtimestamp(min(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
-                                datetime.fromtimestamp(max(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        span = (" | %s to %s" % (datetime.fromtimestamp(min(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                                 datetime.fromtimestamp(max(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))) if trs else ""
         head = "=== %s%s ===" % (tf_label(tf), span)
         full.append(head)
         short.append(head)
         if fetch_summary and tf in fetch_summary:
             fs = fetch_summary[tf]
             full.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" % (fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
-        pa, fa = _bt_cnt(counters, tf, "PINE", None, "sent"), _bt_cnt(counters, tf, "FIX", None, "sent")
-        cl = "  SIGNALS SENT: PINE %d -> FIX %d (%s) | skipped PINE: stale %d, opposite %d, dup %d | FIX: stale %d, opposite %d, dup %d" % (
-            pa, fa, _delta(pa, fa),
-            _bt_cnt(counters, tf, "PINE", None, "stale"), _bt_cnt(counters, tf, "PINE", None, "conflict"), _bt_cnt(counters, tf, "PINE", None, "dup"),
-            _bt_cnt(counters, tf, "FIX", None, "stale"), _bt_cnt(counters, tf, "FIX", None, "conflict"), _bt_cnt(counters, tf, "FIX", None, "dup"))
+        pa = _bt_cnt(counters, tf, "PINE", None, "sent")
+        fa = _bt_cnt(counters, tf, "FIX", None, "sent")
+        oa = _bt_cnt(counters, tf, "OPEN", None, "sent")
+        cl = "  SIGNALS SENT: PINE %d | FIX %d (%s vs PINE) | OPEN %d (%s vs PINE) | conflicts PINE/FIX/OPEN %d/%d/%d" % (
+            pa, fa, _delta(pa, fa), oa, _delta(pa, oa),
+            _bt_cnt(counters, tf, "PINE", None, "conflict"), _bt_cnt(counters, tf, "FIX", None, "conflict"),
+            _bt_cnt(counters, tf, "OPEN", None, "conflict"))
         full.append(cl)
         short.append(cl)
         for e in range(3):
-            a_, b_ = _bt_cnt(counters, tf, "PINE", e, "sent"), _bt_cnt(counters, tf, "FIX", e, "sent")
-            ln = "    %-9s PINE %d -> FIX %d (%s)" % (ENG_NAMES[e], a_, b_, _delta(a_, b_))
+            a_, b_, o_ = (_bt_cnt(counters, tf, m, e, "sent") for m in ("PINE", "FIX", "OPEN"))
+            ln = "    %-9s PINE %d | FIX %d | OPEN %d" % (ENG_NAMES[e], a_, b_, o_)
             full.append(ln)
             short.append(ln)
-        for model, title in (("FIX", "FIX (entry fixed) <- decision table"), ("PINE", "PINE (old entry) <- reference")):
+        for model, title in (("FIX", "FIX (signal close entry)"), ("OPEN", "OPEN (next candle open entry)"), ("PINE", "PINE (previous close reference)")):
             sub = [r for r in trs if r[0] == model]
             full.append(" " + title)
-            if model == "FIX":
+            if model in ("FIX", "OPEN"):
                 short.append(" " + title)
             tot = len(sub) or 1
             for e in range(3):
                 se = [r for r in sub if r[3] == e]
                 full.append(_bt_row(ENG_NAMES[e], bt_stats(se), 100.0 * len(se) / tot))
-                if model == "FIX":
+                if model in ("FIX", "OPEN"):
                     short.append(_bt_row_short(ENG_NAMES[e], bt_stats(se)))
             full.append(_bt_row("ALL", bt_stats(sub)))
-            if model == "FIX":
+            if model in ("FIX", "OPEN"):
                 short.append(_bt_row_short("ALL", bt_stats(sub)))
                 for e in range(3):
                     for sd in ("LONG", "SHORT"):
@@ -2629,30 +2602,26 @@ def bt_report(trades, counters, ncoins, fetch_summary=None):
     rf, rs_ = research_sections(trades)
     full += rf
     short += rs_
-    pv_full, pv_short = pine_vs_bot_sections(trades)
-    full[7:7] = pv_full                      # the Pine vs Bot base always comes first, right after the header
-    short[6:6] = pv_short
     return full, short
 
 
 def bt_write_csv(trades, path):
     import csv
-    rows = [r for r in trades if r[12] != "OPEN" or r[0] == "FIX"]
-    fixr = [r for r in rows if r[0] == "FIX"]
-    per = _period_fn(fixr) if fixr else None      # same time cut-offs as the report (computed on the bot rows)
-    head = ["model", "tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "class", "stage",
-            "exit_utc", "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
+    fix = [r for r in trades if r[0] == "FIX" and r[20] is not None]
+    per = _period_fn(fix) if fix else None
+    head = ["tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "class", "stage", "exit_utc",
+            "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
 
     def fmt(x):
         return ("%.6g" % x) if isinstance(x, float) else x
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(head)
-        for r in rows:
-            ft = r[20] or {}
-            row = [r[0], r[1], r[2], ENG_NAMES[r[3]], r[4],
+        for r in fix:
+            ft = r[20]
+            row = [r[1], r[2], ENG_NAMES[r[3]], r[4],
                    datetime.fromtimestamp(r[5] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
-                   r[6], r[7], r[8], r[9], r[10], r[11], r[19], r[12], r[13],
+                   r[6], r[7], r[8], r[9], r[10], r[12], r[13],
                    datetime.fromtimestamp(r[14] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
                    r[15], r[16], r[17], r[18], ("dev", "val", "test")[per(r)]] + [ft.get(k, NAN) for k in FEATURES + FEAT_LOG_ONLY]
             w.writerow([fmt(x) for x in row])
@@ -2680,9 +2649,10 @@ def run_backtest():
     coins = sorted(syms, key=lambda x: -vol.get(x, 0))
     if BT_COINS > 0:
         coins = coins[:BT_COINS]
-    print("backtest: %d coins, timeframes %s, entry-fix study (no fees), ltf_confirm=%s" % (
+    print("backtest: %d coins, timeframes %s, PINE/FIX/OPEN entry comparison (gross RR, no fees), ltf_confirm=%s" % (
         len(coins), ",".join(BT_TFS), BT_LTF_CONFIRM))
-    htf_days = 400
+    # Full 4H context is required across the longest backtest TF history (especially 1W).
+    htf_days = max(BT_CAPS.values()) + 45
     from concurrent.futures import ProcessPoolExecutor
     trades, counters = [], {}
     pending = []
