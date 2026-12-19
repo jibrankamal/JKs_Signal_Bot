@@ -23,7 +23,6 @@ Usage:
 import json
 import math
 import os
-import re
 import sys
 import threading
 import time
@@ -2285,7 +2284,6 @@ def _mean11(rows):
 
 def scan_rules(dev, val, label=""):
     """Single-feature threshold rules chosen on DEV only, then required to hold on VALIDATION. Returns validated rules."""
-    from bisect import bisect_left
     if len(dev) < 2 * SCAN_MIN_N or not val:
         return []
     base_dev, base_val = _mean11(dev), _mean11(val)
@@ -2349,6 +2347,15 @@ def _period_stats_line(title, rows_by_p):
     return "  %-22s %s" % (title, " | ".join(parts))
 
 
+def _rule_row(rl):
+    return "    %-34s dev %+.2fR (n=%d, gain %+.2f) | val %+.2fR (n=%d, gain %+.2f)" % (
+        _rule_text(rl), rl["dev_avg"], rl["dev_n"], rl["dev_gain"], rl["val_avg"], rl["val_n"], rl["val_gain"])
+
+
+def _tf_ord(tf):
+    return BT_TF_ORDER.index(tf) if tf in BT_TF_ORDER else 99
+
+
 def load_baseline():
     try:
         with open(BT_BASELINE_FILE) as f:
@@ -2408,13 +2415,391 @@ def research_sections(trades):
         full.append(" POOLED all timeframes | %s %s | dev base %+.2fR n=%d | val base %+.2fR n=%d | validated rules: %d" % (
             ENG_NAMES[e], sd, _mean11(g[0]), len(g[0]), _mean11(g[1]), len(g[1]), len(rs)))
         for rl in rs[:3]:
-            full.append("    %-34s dev %+.2fR (n=%d, gain %+.2f) | val %+.2fR (n=%d, gain %+.2f)" % (
-                _rule_text(rl), rl["dev_avg"], rl["dev_n"], rl["dev_gain"], rl["val_avg"], rl["val_n"], rl["val_gain"]))
-    for (tf, e, sd), g in sorted(grp.items(), key=lambda kv: (BT_TF_ORDER.index(kv[0][0]), kv[0][1], kv[0][2])):
+            full.append(_rule_row(rl))
+    for (tf, e, sd), g in sorted(grp.items(), key=lambda kv: (_tf_ord(kv[0][0]), kv[0][1], kv[0][2])):
         rs = scan_rules(g[0], g[1])
         rules_tf[(tf, e, sd)] = rs
         if rs:
             full.append(" %s %s %s | dev base %+.2fR n=%d | val base %+.2fR n=%d" % (tf_label(tf), ENG_NAMES[e], sd, _mean11(g[0]), len(g[0]), _mean11(g[1]), len(g[1])))
             for rl in rs[:2]:
-                full.append("    %-34s dev %+.2fR (n=%d, gain %+.2f) | val %+.2fR (n=%d, gain %+.2f)" % (
-             
+                full.append(_rule_row(rl))
+    full.append("")
+    # ---- setup (portfolio) --------------------------------------------------------------
+    chosen = []
+    for (tf, e, sd), g in sorted(grp.items(), key=lambda kv: (_tf_ord(kv[0][0]), kv[0][1], kv[0][2])):
+        options = [None] + rules_tf.get((tf, e, sd), [])[:3] + rules_pooled.get((e, sd), [])[:3]
+        best = None
+        for rl in options:
+            dv = g[0] if rl is None else [r for r in g[0] if _rule_keep(r, rl)]
+            vl = g[1] if rl is None else [r for r in g[1] if _rule_keep(r, rl)]
+            if len(dv) < SCAN_MIN_N or len(vl) < SCAN_VAL_MIN_N:
+                continue
+            da, va = _mean11(dv), _mean11(vl)
+            sdv = math.sqrt(sum((r[18] - va) ** 2 for r in vl) / max(1, len(vl) - 1))
+            if da < PORT_DEV_MIN or va < PORT_VAL_MIN or va * math.sqrt(len(vl)) / (sdv + 1e-9) < 1.64:
+                continue                     # also: validation average must be > 0 by at least 1.64 standard errors
+            score = min(da, va)
+            if best is None or score > best[0]:
+                best = (score, rl)
+        if best:
+            chosen.append(((tf, e, sd), best[1]))
+    full.append("SETUP BUILT FROM DEV+VALIDATION ONLY (group must be >= %+.2fR on dev, >= %+.2fR and statistically > 0 on validation, with its best rule if any)" % (PORT_DEV_MIN, PORT_VAL_MIN))
+    short.append("SETUP (chosen on dev+validation, TEST = untouched last %d%%)" % ((1 - SPLIT_VAL) * 100))
+    if not chosen:
+        full.append("  no engine/timeframe/side group passed both dev and validation - no setup can be recommended from this data")
+        short.append("  no group passed dev+validation")
+    else:
+        for (tf, e, sd), rl in chosen:
+            ln = "  %-4s %-9s %-5s rule: %s" % (tf_label(tf), ENG_NAMES[e], sd, _rule_text(rl) if rl else "none (base engine signal)")
+            full.append(ln)
+            short.append(ln)
+        sel = {"dev": [], "val": [], "test": []}
+        allb = {"dev": [], "val": [], "test": []}
+        nm = ("dev", "val", "test")
+        for (tf, e, sd), rl in chosen:
+            g = grp[(tf, e, sd)]
+            for p in (0, 1, 2):
+                sel[nm[p]] += g[p] if rl is None else [r for r in g[p] if _rule_keep(r, rl)]
+        for r in fix:
+            allb[nm[per(r)]].append(r)
+        full.append(" RESULT of the setup vs ALL signals of the bot (same dates, same entry model):")
+        short.append(" RESULT (setup vs all bot signals):")
+        for p in nm:
+            a, b = _pf(sel[p]), _pf(allb[p])
+            if a and b:
+                ln = "  %-4s setup n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR sum %+.0fR DD %.0fR | all n=%d 1:1 %.0f%% %+.2fR mgd %+.2fR sum %+.0fR DD %.0fR | gain %+.2fR/signal" % (
+                    p.upper() if p == "test" else p, a["n"], a["wr11"], a["avg11"], a["avgm"], a["sumR"], a["dd"],
+                    b["n"], b["wr11"], b["avg11"], b["avgm"], b["sumR"], b["dd"], a["avg11"] - b["avg11"])
+                full.append(ln)
+                short.append(ln)
+        full.append("  NOTE: only the TEST line is an honest estimate. If it is much worse than dev/val, the setup was overfitted - do not trade it.")
+    full.append("")
+    return full, short
+
+
+# ============================================================
+# BASE REPORT: PINE vs BOT (entry difference -> engine performance -> long/short ratio -> engine x side matrix)
+# ============================================================
+PVB_NOMINAL_R, PVB_NOMINAL_WR = 0.03, 2.0      # entry difference is "nominal" when avg 1:1 R differs <= 0.03R and win-rate <= 2 points
+
+
+def _cell(st):
+    if not st:
+        return "-"
+    return "n=%d %.0f%% %+.2fR mgd %+.2fR DD %.0fR" % (st["n"], st["wr11"], st["avg11"], st["avgm"], st["dd"])
+
+
+def pine_vs_bot_sections(trades):
+    P = [r for r in trades if r[0] == "PINE" and r[12] != "OPEN"]
+    B = [r for r in trades if r[0] == "FIX" and r[12] != "OPEN"]
+    tfs = [tf for tf in BT_TF_ORDER if any(r[1] == tf for r in B)]
+    full, short = [], []
+
+    def sel(rows, tf, e=None, sd=None):
+        return [r for r in rows if r[1] == tf and (e is None or r[3] == e) and (sd is None or r[4] == sd)]
+    full.append("######## BASE: PINE vs BOT  (read this first, every decision starts here) ########")
+    full.append("PINE = indicator exactly as written (entry = previous candle close). BOT = what can really be filled from the alert (entry = signal-candle close, SL/TP re-anchored). Same coins, same candles, no fees.")
+    full.append("")
+    h1 = "1) ENTRY: Pine entry vs bot entry. gap = R the price had already travelled from Pine EN to the alert price (+ = bot enters later than Pine, - = bot enters at a better price)."
+    h1b = "   Verdict NOMINAL if |avg 1:1 R diff| <= %.2fR and |win-rate diff| <= %.0f pts, otherwise ENTRY FIX REQUIRED." % (PVB_NOMINAL_R, PVB_NOMINAL_WR)
+    s1 = [h1, h1b]
+    for tf in tfs:
+        for e in range(3):
+            p, b = sel(P, tf, e), sel(B, tf, e)
+            sp, sb = bt_stats(p), bt_stats(b)
+            if not sp or not sb:
+                continue
+            gaps = [r[19] for r in p]
+            gp = [abs(r[11] - r[6]) / r[6] * 100.0 for r in p if r[6]]
+            dwr, dav = sb["wr11"] - sp["wr11"], sb["avg11"] - sp["avg11"]
+            verdict = "NOMINAL" if (abs(dav) <= PVB_NOMINAL_R and abs(dwr) <= PVB_NOMINAL_WR) else "FIX REQUIRED"
+            s1.append("   %-4s %-9s gap median %+.2fR mean %+.2fR, >0.25R in %.0f%% of signals, %.2f%% of price | 1:1 WR %.0f%% -> %.0f%% (%+.0f) | avg R %+.2f -> %+.2f (%+.2f) | %s" % (
+                tf_label(tf), ENG_NAMES[e], _med(gaps), sum(gaps) / len(gaps), 100.0 * sum(1 for g in gaps if abs(g) > 0.25) / len(gaps),
+                sum(gp) / max(1, len(gp)), sp["wr11"], sb["wr11"], dwr, sp["avg11"], sb["avg11"], dav, verdict))
+    full += s1 + [""]
+    short += s1 + [""]
+    s2 = ["2) ENGINE PERFORMANCE per timeframe (1:1 win-rate, avg 1:1 R, managed R, max drawdown in R)"]
+    for tf in tfs:
+        for e in range(3):
+            sp, sb = _pf(sel(P, tf, e)), _pf(sel(B, tf, e))
+            if sp or sb:
+                s2.append("   %-4s %-9s PINE %s | BOT %s" % (tf_label(tf), ENG_NAMES[e], _cell(sp), _cell(sb)))
+    full += s2 + [""]
+    s3 = ["3) LONG / SHORT RATIO per timeframe (signals sent)"]
+    for tf in tfs:
+        for e in range(3):
+            out = []
+            for nm, rows in (("PINE", P), ("BOT", B)):
+                g = sel(rows, tf, e)
+                lo = sum(1 for r in g if r[4] == "LONG")
+                out.append("%s long %d / short %d (%.0f%% long)" % (nm, lo, len(g) - lo, 100.0 * lo / len(g) if g else 0))
+            s3.append("   %-4s %-9s %s" % (tf_label(tf), ENG_NAMES[e], " | ".join(out)))
+    full += s3 + [""]
+    short += s3 + [""]
+    s4 = ["4) WHERE EACH ENGINE IS PROFITABLE: timeframe x engine x direction (Pine vs Bot)"]
+    for tf in tfs:
+        for e in range(3):
+            for sd in ("LONG", "SHORT"):
+                sp, sb = _pf(sel(P, tf, e, sd)), _pf(sel(B, tf, e, sd))
+                if sp or sb:
+                    s4.append("   %-4s %-9s %-5s PINE %s | BOT %s%s" % (
+                        tf_label(tf), ENG_NAMES[e], sd, _cell(sp), _cell(sb),
+                        (" | diff %+.2fR" % (sb["avg11"] - sp["avg11"])) if (sp and sb) else ""))
+    full += s4 + [""]
+    return full, short
+
+
+def bt_report(trades, counters, ncoins, fetch_summary=None):
+    full = [
+        "BACKTEST - ENTRY FIX STUDY | MEXC | %d coins | NO fees / NO slippage | LTF_CONFIRM=%s" % (ncoins, "ON" if BT_LTF_CONFIRM else "OFF"),
+        "PINE = old behaviour (entry = previous candle close, signal candle checked for TP/SL, flip exit at previous close).",
+        "FIX  = entry/ATR/SL/TP anchored on the SIGNAL candle close, signal candle cannot hit TP/SL, flip exit at the opposite-signal candle close.",
+        "Only signals the bot would send (after opposite-block / dedupe / stale rules). One engine's continuation signals while its trade is open are not signals.",
+        "Outcome classes (% of signals): SL = stopped before TP1 | flip before TP1 | reach TP1 = the 1:1 target = trail-BE (stopped at entry) + trail-TP2 (stopped at TP1 after TP2) + TP3 + flip after TP1.",
+        "1:1 win-rate = TP1 / (TP1 + SL) ; 1:1 avg R = +1 TP1 first, -1 SL first, exit price R if flipped first. managed R = real script management (BE trail, TP2/TP3, flip).",
+        "",
+    ]
+    short = list(full[:3]) + [full[4], full[5], ""]
+    fix_rows_all = [r for r in trades if r[0] == "FIX"]
+    for tf in BT_TFS:
+        trs = [r for r in trades if r[1] == tf]
+        if not trs:
+            continue
+        span = " | %s to %s" % (datetime.fromtimestamp(min(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"),
+                                datetime.fromtimestamp(max(r[5] for r in trs) / 1000, timezone.utc).strftime("%Y-%m-%d"))
+        head = "=== %s%s ===" % (tf_label(tf), span)
+        full.append(head)
+        short.append(head)
+        if fetch_summary and tf in fetch_summary:
+            fs = fetch_summary[tf]
+            full.append("  data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" % (fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
+        pa, fa = _bt_cnt(counters, tf, "PINE", None, "sent"), _bt_cnt(counters, tf, "FIX", None, "sent")
+        cl = "  SIGNALS SENT: PINE %d -> FIX %d (%s) | skipped PINE: stale %d, opposite %d, dup %d | FIX: stale %d, opposite %d, dup %d" % (
+            pa, fa, _delta(pa, fa),
+            _bt_cnt(counters, tf, "PINE", None, "stale"), _bt_cnt(counters, tf, "PINE", None, "conflict"), _bt_cnt(counters, tf, "PINE", None, "dup"),
+            _bt_cnt(counters, tf, "FIX", None, "stale"), _bt_cnt(counters, tf, "FIX", None, "conflict"), _bt_cnt(counters, tf, "FIX", None, "dup"))
+        full.append(cl)
+        short.append(cl)
+        for e in range(3):
+            a_, b_ = _bt_cnt(counters, tf, "PINE", e, "sent"), _bt_cnt(counters, tf, "FIX", e, "sent")
+            ln = "    %-9s PINE %d -> FIX %d (%s)" % (ENG_NAMES[e], a_, b_, _delta(a_, b_))
+            full.append(ln)
+            short.append(ln)
+        for model, title in (("FIX", "FIX (entry fixed) <- decision table"), ("PINE", "PINE (old entry) <- reference")):
+            sub = [r for r in trs if r[0] == model]
+            full.append(" " + title)
+            if model == "FIX":
+                short.append(" " + title)
+            tot = len(sub) or 1
+            for e in range(3):
+                se = [r for r in sub if r[3] == e]
+                full.append(_bt_row(ENG_NAMES[e], bt_stats(se), 100.0 * len(se) / tot))
+                if model == "FIX":
+                    short.append(_bt_row_short(ENG_NAMES[e], bt_stats(se)))
+            full.append(_bt_row("ALL", bt_stats(sub)))
+            if model == "FIX":
+                short.append(_bt_row_short("ALL", bt_stats(sub)))
+                for e in range(3):
+                    for sd in ("LONG", "SHORT"):
+                        sx = [r for r in sub if r[3] == e and r[4] == sd]
+                        if sx:
+                            full.append(_bt_row("%s %s" % (ENG_NAMES[e][:4], sd[:1]), bt_stats(sx)))
+        full.append("")
+        short.append("")
+    # ranking of engine x timeframe (FIX) by pure 1:1 average R, with a time-split stability check
+    def _rank(keyf, title, min_n=50):
+        groups = {}
+        for r in fix_rows_all:
+            groups.setdefault(keyf(r), []).append(r)
+        rk = []
+        for k, g in groups.items():
+            st = bt_stats(g)
+            if not st or st["n"] < min_n:
+                continue
+            mid = _med([r[5] for r in g])
+            h1, h2 = bt_stats([r for r in g if r[5] < mid]), bt_stats([r for r in g if r[5] >= mid])
+            rk.append((st["avg11"], k, st, h1, h2))
+        rk.sort(key=lambda x: -x[0])
+        lines = [title]
+        for idx, (_, k, st, h1, h2) in enumerate(rk, 1):
+            lines.append("  %2d. %-22s n=%-5d TP1 %.0f%% SL %.0f%% | 1:1 WR %.0f%% avg %+.2fR (1st half %s / 2nd half %s) | managed %+.2fR | sum %+.0fR" % (
+                idx, k, st["n"], 100.0 * st["tp1"] / st["n"], _pct(st, "SL"), st["wr11"], st["avg11"],
+                ("%+.2f" % h1["avg11"]) if h1 else "-", ("%+.2f" % h2["avg11"]) if h2 else "-", st["avgm"], st["sum"]))
+        return lines
+    rk1 = _rank(lambda r: "%s %s" % (ENG_NAMES[r[3]], tf_label(r[1])), "RANKING FIX - engine x timeframe (by 1:1 avg R, n>=50)")
+    rk2 = _rank(lambda r: "%s %s %s" % (ENG_NAMES[r[3]], tf_label(r[1]), r[4]), "RANKING FIX - engine x timeframe x side (by 1:1 avg R, n>=50)")
+    full += rk1 + [""] + rk2 + [""]
+    short += rk1 + [""]
+    rf, rs_ = research_sections(trades)
+    full += rf
+    short += rs_
+    pv_full, pv_short = pine_vs_bot_sections(trades)
+    full[7:7] = pv_full                      # the Pine vs Bot base always comes first, right after the header
+    short[6:6] = pv_short
+    return full, short
+
+
+def bt_write_csv(trades, path):
+    import csv
+    rows = [r for r in trades if r[12] != "OPEN" or r[0] == "FIX"]
+    fixr = [r for r in rows if r[0] == "FIX"]
+    per = _period_fn(fixr) if fixr else None      # same time cut-offs as the report (computed on the bot rows)
+    head = ["model", "tf", "coin", "engine", "side", "candle_open_utc", "EN", "SL", "TP1", "TP2", "TP3", "alert_price", "moved_R", "class", "stage",
+            "exit_utc", "bars_held", "R_gross", "R_gross_script_order", "R_1to1", "period"] + FEATURES + FEAT_LOG_ONLY
+
+    def fmt(x):
+        return ("%.6g" % x) if isinstance(x, float) else x
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(head)
+        for r in rows:
+            ft = r[20] or {}
+            row = [r[0], r[1], r[2], ENG_NAMES[r[3]], r[4],
+                   datetime.fromtimestamp(r[5] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                   r[6], r[7], r[8], r[9], r[10], r[11], r[19], r[12], r[13],
+                   datetime.fromtimestamp(r[14] / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                   r[15], r[16], r[17], r[18], ("dev", "val", "test")[per(r)]] + [ft.get(k, NAN) for k in FEATURES + FEAT_LOG_ONLY]
+            w.writerow([fmt(x) for x in row])
+
+
+def run_backtest():
+    invalid = [tf for tf in BT_TFS if tf not in BT_CAPS]
+    if invalid:
+        raise SystemExit("Unsupported BT_TFS: %s" % ", ".join(invalid))
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the backtest needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    coins = sorted(syms, key=lambda x: -vol.get(x, 0))
+    if BT_COINS > 0:
+        coins = coins[:BT_COINS]
+    print("backtest: %d coins, timeframes %s, entry-fix study (no fees), ltf_confirm=%s" % (
+        len(coins), ",".join(BT_TFS), BT_LTF_CONFIRM))
+    # HTF (4h) history must reach as far back as the deepest timeframe, otherwise Sniper/Momentum (which need HTF data) silently stop firing on older candles
+    htf_days = max([BT_CAPS[tf] for tf in BT_TFS if tf in BT_CAPS] + [400]) + 60
+    from concurrent.futures import ProcessPoolExecutor
+    trades, counters = [], {}
+    pending = []
+    fetch_summary = {tf: {"jobs": 0, "bars": 0, "short": 0} for tf in BT_TFS}
+    t0 = time.time()
+    return_counts = []
+    fu_tf = {}
+    fu_info = {}
+    needed_subs = sorted({s for tf in BT_TFS for s in LTF_MOM_MAP.get(tf, ())}) if BT_LTF_CONFIRM else []
+    btc_by_tf = {}
+    btc_sym = next((x for x in syms if str(syms[x]["name"]).upper().startswith("BTCUSDT")), None)
+    if btc_sym:
+        for tf in BT_TFS:
+            try:
+                br = fetch_hist(btc_sym, tf, BT_CAPS[tf], now_ts)
+                if len(br) > 250:
+                    bc = [float(x[4]) for x in br]
+                    btc_by_tf[tf] = {"t": [int(x[0]) for x in br], "c": bc, "ema": ema(bc, 200)}
+            except Exception as err:
+                print("BTC context for %s failed: %s" % (tf, err))
+    print("BTC regime context: %s" % (",".join(btc_by_tf) or "none (btc features will be empty)"))
+
+    def harvest(block):
+        for fu in list(pending):
+            if block or fu.done():
+                pending.remove(fu)
+                try:
+                    tr, cn = fu.result()
+                except Exception as err:
+                    info = fu_info.get(fu, ("?", fu_tf.get(fu, "?")))
+                    print("worker error (%s %s): %s" % (info[0], info[1], err))
+                    continue
+                trades.extend(tr)
+                return_counts.append((fu_tf[fu], cn))
+
+    with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+        for idx, sym in enumerate(coins):
+            htf = fetch_hist(sym, "4h", htf_days, now_ts)
+            if len(htf) < 100:
+                continue
+            sub_map = {}
+            if BT_LTF_CONFIRM and needed_subs:
+                max_days = max(BT_CAPS.get(tf, 365) for tf in BT_TFS)
+                s_start = int(now_ts) - int(max_days * 86400)
+                for s_tf in needed_subs:
+                    sub_map[s_tf] = fetch_sub_tf_rows(sym, s_tf, s_start, int(now_ts))
+            for tf in BT_TFS:
+                rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                fetch_summary[tf]["bars"] += len(rows)
+                if len(rows) < BT_MIN_BARS:
+                    fetch_summary[tf]["short"] += 1
+                    continue
+                fetch_summary[tf]["jobs"] += 1
+                fu = ex.submit(bt_compute, (sym, syms[sym]["name"], tf, rows, htf, sub_map, btc_by_tf.get(tf)))
+                fu_tf[fu] = tf
+                fu_info[fu] = (sym, tf)
+                pending.append(fu)
+            if idx % 10 == 9:
+                print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
+            harvest(False)
+        harvest(True)
+    for tf, cn in return_counts:
+        agg = counters.setdefault(tf, {})
+        for k, v in cn.items():
+            agg[k] = agg.get(k, 0) + v
+    print("backtest finished in %d s | %d alert signals" % (time.time() - t0, len(trades)))
+    for tf in BT_TFS:
+        fs = fetch_summary[tf]
+        print("  %s data: %d coin jobs | %d closed candles fetched | %d coins below %d bars" %
+              (tf_label(tf), fs["jobs"], fs["bars"], fs["short"], BT_MIN_BARS))
+    bt_post_features(trades)
+    lines, tg_lines = bt_report(trades, counters, len(coins), fetch_summary)
+    text = "\n".join(lines)
+    print("\n" + text)
+    try:
+        with open(os.path.join(BT_OUT_DIR, "bt_report.txt"), "w") as f:
+            f.write(text)
+        bt_write_csv(trades, os.path.join(BT_OUT_DIR, "bt_trades.csv"))
+        print("saved bt_report.txt and bt_trades.csv")
+    except Exception as err:
+        print("could not save files:", err)
+    chunk = ""
+    for ln in tg_lines:          # Telegram gets the short decision table; the full report + CSV are in the run artifact
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a and a[0] == "--test-telegram":
+        m = "✅ Test message from JK Signal Bot"
+        r1 = tg_only(m) if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID else False
+        r2 = ntfy_send(m)
+        print("Telegram:", "OK" if r1 else "FAILED (token / chat id missing or wrong)")
+        print("ntfy    :", "OK" if r2 else ("FAILED" if NTFY_TOPIC else "disabled"))
+        if not (r1 or r2):
+            sys.exit(1)
+    elif a and a[0] == "--get-chat-id":
+        get_chat_id()
+    elif a and a[0] == "--list-symbols":
+        list_symbols()
+    elif a and a[0] == "--study":
+        run_study()
+    elif a and a[0] == "--backtest":
+        run_backtest()
+    elif a and a[0] == "--check" and len(a) >= 3:
+        check(a[1].upper(), a[2].lower())
+    elif a and a[0] == "--once":
+        run_forever(once=True)
+    else:
+        start_health_server()
+        run_forever()
