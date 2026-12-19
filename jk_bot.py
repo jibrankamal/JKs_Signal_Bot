@@ -1950,7 +1950,9 @@ def _inc(cnt, key, k=1):
     cnt[key] = cnt.get(key, 0) + k
 
 
-def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
+def _kept_events(model, D, tfmin, tf, sub_map, cnt):
+    """The signals the bot would really send for one coin/timeframe (after alert switches, opposite-block, stale, LTF, dedupe, risk check).
+    Shared by Backtest #1 and the exit study so both always use exactly the same signal universe. Returns [(bar_index, event), ...]."""
     fix = model == "FIX"
     tf_ms = tfmin * 60000
     events = simulate_bt(D, tfmin, tf, fix)
@@ -1988,33 +1990,44 @@ def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
                 seen.add(key)
                 kept.append(e)
         for e in kept:
-            side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
-            alert_px = c[i]
+            ep0, sl0 = e[4], e[5]
             risk0 = abs(ep0 - sl0)
             if (not math.isfinite(risk0) or risk0 <= 1e-12 * max(1.0, abs(ep0), abs(sl0))
-                    or not math.isfinite(alert_px) or not math.isfinite(ep0)):
+                    or not math.isfinite(c[i]) or not math.isfinite(ep0)):
                 _inc(cnt, "%s|%d|invalid" % (model, e[1]))
                 continue
-            st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "strict", fix)
-            sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "script", fix)
-            if st is None or sc is None:
-                _inc(cnt, "%s|%d|invalid" % (model, e[1]))
-                continue
-            cls, stage, j, R, _thirds = st
-            if cls == "OPEN":
-                r11 = 0.0
-                _inc(cnt, "%s|%d|open" % (model, e[1]))
-            elif stage >= 1:
-                r11 = 1.0
-            elif cls == "SL":
-                r11 = -1.0
-            else:
-                r11 = R                      # flipped before TP1 or SL: whatever the exit price gave
-            moved = (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0)
-            _inc(cnt, "%s|%d|sent" % (model, e[1]))
-            out.append((model, tf, name, e[1], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
-                        cls, stage, t[j], j - i, R, sc[3], r11, moved,
-                        (_features(ctx, i, side, t[i]) if (ctx is not None and fix) else None)))
+            out.append((i, e))
+    return out
+
+
+def _bt_model_rows(model, D, tfmin, tf, name, sub_map, cnt, ctx=None):
+    fix = model == "FIX"
+    c, t = D["c"], D["t"]
+    out = []
+    for i, e in _kept_events(model, D, tfmin, tf, sub_map, cnt):
+        side, ep0, sl0, t1, t2, t3 = e[3], e[4], e[5], e[6], e[7], e[8]
+        alert_px = c[i]
+        risk0 = abs(ep0 - sl0)
+        st = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "strict", fix)
+        sc = trade_outcome(D, i, side, ep0, sl0, t1, t2, t3, ep0, e[12], "script", fix)
+        if st is None or sc is None:
+            _inc(cnt, "%s|%d|invalid" % (model, e[1]))
+            continue
+        cls, stage, j, R, _thirds = st
+        if cls == "OPEN":
+            r11 = 0.0
+            _inc(cnt, "%s|%d|open" % (model, e[1]))
+        elif stage >= 1:
+            r11 = 1.0
+        elif cls == "SL":
+            r11 = -1.0
+        else:
+            r11 = R                      # flipped before TP1 or SL: whatever the exit price gave
+        moved = (alert_px - ep0) / risk0 * (1.0 if side == "LONG" else -1.0)
+        _inc(cnt, "%s|%d|sent" % (model, e[1]))
+        out.append((model, tf, name, e[1], side, t[i], ep0, sl0, t1, t2, t3, alert_px,
+                    cls, stage, t[j], j - i, R, sc[3], r11, moved,
+                    (_features(ctx, i, side, t[i]) if (ctx is not None and fix) else None)))
     return out
 
 
@@ -2778,6 +2791,463 @@ def run_backtest():
     if chunk.strip():
         tg_send(chunk)
 
+# ============================================================
+# BACKTEST #2: EXIT STRATEGY COMPARISON (FIX entry only, same signal universe as Backtest #1)
+# ============================================================
+EX_TFS = [x.strip().lower() for x in os.environ.get("EX_TFS", "5m,15m,30m,1h,2h,4h,1d,1w").split(",") if x.strip()]
+EX_OUT_DIR = os.environ.get("EX_OUT_DIR", BT_OUT_DIR)
+EX_STRATS = ("A", "B", "C", "D")
+EX_NAMES = {"A": "TP1-only", "B": "TP2-only", "C": "TP3-only", "D": "Managed"}
+EX_BASE = {"A": 17, "B": 21, "C": 25, "D": 29}
+# row layout: 0 tf | 1 coin | 2 engine | 3 side | 4 t_open_ms | 5 entry | 6 SL | 7 TP1 | 8 TP2 | 9 TP3 | 10 risk % of price | 11 flip_ms (0 = none)
+#  12 reach (0-3, reference path) | 13 reference end (SL/TP3/FLIP/OPEN) | 14 amb1 | 15 amb2 | 16 amb3 (SL candle also touched TP1/TP2/TP3)
+#  A 17-20 | B 21-24 | C 25-28 : kind (SL/TP/FLIP/OPEN), exit_ms, bars, realized R
+#  D 29-34 : class (SL/BE/TP2s/TP3/FLIP/OPEN), exit_ms, bars, R of the final exit, stage, R with equal thirds
+
+
+def exit_study_outcomes(D, i, side, ep, sl, t1, t2, t3, kill):
+    """Four independent exits on ONE signal. A/B/C are separate state machines (each ignores the lower targets); the reference path only records
+    how far price went before the ORIGINAL stop / flip. Inside one candle the stop is always checked BEFORE any target (conservative)."""
+    h, l, c = D["h"], D["l"], D["c"]
+    n = len(c)
+    long_ = side == "LONG"
+    sg = 1.0 if long_ else -1.0
+    risk = abs(ep - sl)
+    horizon = min(kill, n - 1) if kill is not None else n - 1
+    tgt = {"A": t1, "B": t2, "C": t3}
+    res = {"A": None, "B": None, "C": None}
+    reach, ref_end = 0, None
+    amb = [0, 0, 0]
+    for j in range(i + 1, horizon + 1):
+        hi, lo = h[j], l[j]
+        sl_hit = (lo <= sl) if long_ else (hi >= sl)
+        for k in ("A", "B", "C"):
+            if res[k] is None:
+                if sl_hit:
+                    res[k] = ("SL", j, -1.0)
+                elif (hi >= tgt[k]) if long_ else (lo <= tgt[k]):
+                    res[k] = ("TP", j, sg * (tgt[k] - ep) / risk)
+        if ref_end is None:
+            if sl_hit:
+                ref_end = "SL"
+                for q, tq in enumerate((t1, t2, t3)):
+                    if reach < q + 1 and ((hi >= tq) if long_ else (lo <= tq)):
+                        amb[q] = 1
+            else:
+                if reach < 1 and ((hi >= t1) if long_ else (lo <= t1)):
+                    reach = 1
+                if reach < 2 and ((hi >= t2) if long_ else (lo <= t2)):
+                    reach = 2
+                if reach < 3 and ((hi >= t3) if long_ else (lo <= t3)):
+                    reach = 3
+                    ref_end = "TP3"
+        if ref_end is not None and all(res[k] is not None for k in res):
+            break
+    for k in res:
+        if res[k] is None:
+            if kill is not None:
+                res[k] = ("FLIP", horizon, sg * (c[horizon] - ep) / risk)
+            else:
+                res[k] = ("OPEN", n - 1, 0.0)
+    if ref_end is None:
+        ref_end = "FLIP" if kill is not None else "OPEN"
+    return res, reach, ref_end, amb
+
+
+def _ex_row(tf, coin, e, i, D):
+    side, ep, sl, t1, t2, t3, kill = e[3], e[4], e[5], e[6], e[7], e[8], e[12]
+    t = D["t"]
+    res, reach, ref_end, amb = exit_study_outcomes(D, i, side, ep, sl, t1, t2, t3, kill)
+    mg = trade_outcome(D, i, side, ep, sl, t1, t2, t3, ep, kill, "strict", True)
+    if mg is None:
+        return None
+    cls, stage, j, Rm, thirds = mg
+    row = [tf, coin, e[1], side, t[i], ep, sl, t1, t2, t3, abs(ep - sl) / ep * 100.0, t[kill] if kill is not None else 0,
+           reach, ref_end, amb[0], amb[1], amb[2]]
+    for k in ("A", "B", "C"):
+        kind, jj, R_ = res[k]
+        row += [kind, t[jj], jj - i, R_]
+    row += [cls, t[j], j - i, Rm if cls != "OPEN" else 0.0, stage, thirds]
+    return tuple(row)
+
+
+def ex_compute(args):
+    sym, name, tf, rows, htf_rows = args[:5]
+    tfmin = TF_MIN[tf]
+    tf_ms = tfmin * 60000
+    D = {"t": [int(r[0]) for r in rows], "o": [r[1] for r in rows], "h": [r[2] for r in rows],
+         "l": [r[3] for r in rows], "c": [r[4] for r in rows], "v": [r[5] for r in rows]}
+    H = build_htf_full(htf_rows)
+    D["hEma"], D["hVol"], D["hAvg"], D["hBull"], D["hBear"] = align_htf(D["t"], tf_ms, H)
+    cnt, out = {}, []
+    for i, e in _kept_events("FIX", D, tfmin, tf, {}, cnt):          # the very same signal universe as Backtest #1 (FIX model)
+        r = _ex_row(tf, name, e, i, D)
+        if r is None:
+            _inc(cnt, "FIX|%d|invalid" % e[1])
+            continue
+        _inc(cnt, "FIX|%d|sent" % e[1])
+        out.append(r)
+    return out, cnt
+
+
+def _ex_complete(r):
+    return r[17] != "OPEN" and r[21] != "OPEN" and r[25] != "OPEN" and r[29] != "OPEN"
+
+
+def _ex_period_fn(rows):
+    bounds = {}
+    for tf in {r[0] for r in rows}:
+        ts = [r[4] for r in rows if r[0] == tf]
+        a, b = min(ts), max(ts)
+        bounds[tf] = (a + SPLIT_DEV * (b - a), a + SPLIT_VAL * (b - a))
+
+    def per(r):
+        b1, b2 = bounds[r[0]]
+        return 0 if r[4] < b1 else (1 if r[4] < b2 else 2)
+    return per
+
+
+def _ex_dd(rows, s):
+    b = EX_BASE[s]
+    eq = peak = dd = 0.0
+    for r in sorted(rows, key=lambda x: x[4]):
+        eq += r[b + 3]
+        peak = max(peak, eq)
+        dd = max(dd, peak - eq)
+    return dd
+
+
+def ex_stats(rows, s):
+    n = len(rows)
+    if n == 0:
+        return None
+    b = EX_BASE[s]
+    kinds = [r[b] for r in rows]
+    Rs = [r[b + 3] for r in rows]
+    sl = kinds.count("SL")
+    flip_R = [r[b + 3] for r in rows if r[b] == "FLIP"]
+    tp1_first = sum(1 for r in rows if r[12] >= 1)
+    sl_first = sum(1 for r in rows if r[12] == 0 and r[13] == "SL")
+    flip0 = sum(1 for r in rows if r[12] == 0 and r[13] == "FLIP")
+    srt = sorted(rows, key=lambda x: x[4])
+    half = len(srt) // 2
+    h1 = [x[b + 3] for x in srt[:half]]
+    h2 = [x[b + 3] for x in srt[half:]]
+    return {
+        "n": n, "sl": 100.0 * sl / n,
+        "tp": 100.0 * (kinds.count("TP") if s != "D" else kinds.count("TP3")) / n,
+        "trail": (100.0 * (kinds.count("BE") + kinds.count("TP2s")) / n) if s == "D" else 0.0,
+        "flip": 100.0 * len(flip_R) / n, "flip_avg": (sum(flip_R) / len(flip_R)) if flip_R else float("nan"),
+        "r1": 100.0 * sum(1 for r in rows if r[12] >= 1) / n, "r2": 100.0 * sum(1 for r in rows if r[12] >= 2) / n,
+        "r3": 100.0 * sum(1 for r in rows if r[12] >= 3) / n,
+        "wr11": (100.0 * tp1_first / (tp1_first + sl_first)) if (tp1_first + sl_first) else float("nan"),
+        "flip0": 100.0 * flip0 / n, "win": 100.0 * sum(1 for x in Rs if x > 0) / n,
+        "avg": sum(Rs) / n, "sum": sum(Rs), "dd": _ex_dd(rows, s),
+        "h1": (sum(h1) / len(h1)) if h1 else float("nan"), "h2": (sum(h2) / len(h2)) if h2 else float("nan"),
+    }
+
+
+def _ex_paired(rows, s1, s2):
+    b1, b2 = EX_BASE[s1] + 3, EX_BASE[s2] + 3
+    d = [r[b1] - r[b2] for r in rows]
+    n = len(d)
+    if n < 30:
+        return float("nan"), float("nan")
+    m = sum(d) / n
+    sd = math.sqrt(sum((x - m) ** 2 for x in d) / (n - 1))
+    return m, (m / (sd / math.sqrt(n))) if sd > 0 else float("nan")
+
+
+def _ex_line(eng, tf, s, st, test_avg):
+    if not st:
+        return "  %-8s %-3s %s:%-8s no signals" % (eng, tf, s, EX_NAMES[s])
+    tpn = "TP%s" % {"A": "1", "B": "2", "C": "3", "D": "3"}[s]
+    trail = (" trail %2.0f%%" % st["trail"]) if s == "D" else ""
+    return ("  %-8s %-3s %s:%-8s n=%-5d | exits: SL %2.0f%% %s %2.0f%%%s flip %2.0f%% (flip avgR %+.2f) | reach(ref): TP1 %2.0f%% TP2 %2.0f%% TP3 %2.0f%% | 1:1 WR %2.0f%% (flip-first %2.0f%% excl.) | win(R>0) %2.0f%% | avgR %+.3f sumR %+6.0f DD %5.0f | 1stH %+.3f 2ndH %+.3f | TEST %s" % (
+        eng, tf, s, EX_NAMES[s], st["n"], st["sl"], tpn, st["tp"], trail, st["flip"], st["flip_avg"] if st["flip_avg"] == st["flip_avg"] else 0.0,
+        st["r1"], st["r2"], st["r3"], st["wr11"], st["flip0"], st["win"], st["avg"], st["sum"], st["dd"], st["h1"], st["h2"],
+        ("%+.3f" % test_avg) if test_avg == test_avg else "n/a"))
+
+
+def ex_validate(sig, counters, fetch_summary, tfs):
+    L = ["VALIDATION (done before any result is shown)"]
+    n = len(sig)
+    comp = [r for r in sig if _ex_complete(r)]
+    L.append(" V1 one signal universe: %d FIX signal IDs; every signal row carries ONE entry/ATR/SL/TP1-3 set that all four exits read. Signals closed under all four exits (used for every table): %d. Excluded because at least one exit was still open at the end of the data: %d." % (n, len(comp), n - len(comp)))
+    for s in EX_STRATS:
+        b = EX_BASE[s]
+        L.append("    %s %-8s still open: %d" % (s, EX_NAMES[s], sum(1 for r in sig if r[b] == "OPEN")))
+    viol = 0
+    for r in sig:
+        if r[17] == "OPEN" or r[21] == "OPEN" or r[25] == "OPEN":
+            continue
+        if (r[17] == "TP") != (r[12] >= 1) or (r[21] == "TP") != (r[12] >= 2) or (r[25] == "TP") != (r[12] == 3):
+            viol += 1
+        for q, bb in ((1, 17), (2, 21), (3, 25)):
+            if r[bb] == "SL" and (r[13] != "SL" or r[12] >= q):
+                viol += 1
+    tpa = sum(1 for r in sig if r[17] == "TP")
+    tpb = sum(1 for r in sig if r[21] == "TP")
+    tpc = sum(1 for r in sig if r[25] == "TP")
+    L.append(" V2 independent state machines agree with the reference path on every signal: %d violations (must be 0). Target exits A(TP1) %d >= B(TP2) %d >= C(TP3) %d: %s" % (
+        viol, tpa, tpb, tpc, "OK" if tpa >= tpb >= tpc else "FAIL"))
+    early = sum(1 for r in sig if r[21] == "TP" and abs(abs(r[8] - r[5]) / abs(r[5] - r[6]) - r[24]) > 1e-6) \
+        + sum(1 for r in sig if r[25] == "TP" and abs(abs(r[9] - r[5]) / abs(r[5] - r[6]) - r[28]) > 1e-6)
+    L.append(" V3 TP2-only / TP3-only exits only at their own target (realized R equals the TP2 / TP3 distance): %d violations (must be 0)." % early)
+    flipbad = 0
+    for r in sig:
+        for s in "ABC":
+            b = EX_BASE[s]
+            if r[b] == "FLIP" and r[b + 1] != r[11]:
+                flipbad += 1
+        if r[29] == "FLIP" and r[30] != r[11]:
+            flipbad += 1
+    L.append(" V4 flip handling: every FLIP exit happens at the close of the same opposite-signal candle for all four exits: %d violations (must be 0)." % flipbad)
+    a1, a2, a3 = (sum(r[14] for r in sig), sum(r[15] for r in sig), sum(r[16] for r in sig))
+    L.append(" V5 intrabar order: stop is ALWAYS checked before targets inside one candle (same rule for all four exits). Signals stopped on a candle that ALSO touched TP1: %d (%.2f%%), TP2: %d (%.2f%%), TP3: %d (%.2f%%). Their true order cannot be known without lower-timeframe data; they are all counted as SL (conservative)." % (
+        a1, 100.0 * a1 / max(1, n), a2, 100.0 * a2 / max(1, n), a3, 100.0 * a3 / max(1, n)))
+    L.append(" V6 data exclusions per timeframe (coin jobs skipped for too little history / signals with invalid risk):")
+    for tf in tfs:
+        fs = (fetch_summary or {}).get(tf, {"jobs": 0, "short": 0})
+        inv = sum(v for k, v in counters.get(tf, {}).items() if k.endswith("|invalid"))
+        L.append("    %-3s coin jobs %d | skipped (history < %d bars) %d | invalid-risk signals %d" % (tf_label(tf), fs["jobs"], BT_MIN_BARS, fs["short"], inv))
+    L.append(" V7 Managed (D) is the unchanged script management (strict order): TP1 -> stop to entry -> TP2 -> stop to TP1 -> TP3, the full position follows the stop; its R is the R of the FINAL exit. 'R thirds' (1/3 closed at each target) is stored in the trades CSV only.")
+    L.append(" V8 open trades are excluded for all four exits at once, so n is identical across the four exits in every table.")
+    L.append("")
+    return L
+
+
+def ex_report(sig, counters, ncoins, fetch_summary):
+    rows_all = [r for r in sig if _ex_complete(r)]
+    per = _ex_period_fn(sig) if sig else None
+    tfs = [tf for tf in BT_TF_ORDER if any(r[0] == tf for r in sig)]
+    main_tfs = [tf for tf in tfs if tf != "1w"]
+    full = [
+        "BACKTEST #2 - EXIT STRATEGY COMPARISON | MEXC | %d coins | FIX entry only | NO fees / NO slippage | LTF_CONFIRM=OFF | no filters, no tuning" % ncoins,
+        "Entry = signal candle CLOSE; SL/TP1-3 and ATR anchored there; the signal candle is not checked; flip = close of the opposite-signal candle.",
+        "A TP1-only | B TP2-only | C TP3-only | D Managed (TP1 -> BE -> TP2 -> TP3, unchanged). All four read the SAME signal rows. R = realized R of the full position.",
+        "reach(ref) = share of signals whose price touched TP1/TP2/TP3 BEFORE the original stop or flip (same number for all four exits - it describes the signal, not the exit). Exit % describe what really closed the trade.",
+        "1:1 WR = TP1 / (TP1 + SL), trades that flip before reaching TP1 or SL are excluded from this ratio and shown as 'flip-first %'. win(R>0) = share of trades with positive realized R.",
+        "Periods are chronological per timeframe: dev %d%% | validation %d%% | TEST last %d%% (nothing is selected or tuned on TEST; TEST is only displayed)." % (SPLIT_DEV * 100, (SPLIT_VAL - SPLIT_DEV) * 100, (1 - SPLIT_VAL) * 100),
+        "",
+    ]
+    short = list(full[:3]) + [""]
+    full += ex_validate(sig, counters, fetch_summary, tfs)
+    short += ex_validate(sig, counters, fetch_summary, tfs)[:7] + [""]
+    grp = {}
+    for r in rows_all:
+        grp.setdefault((r[0], r[2]), {0: [], 1: [], 2: []})[per(r)].append(r)
+    nm = ("DEV", "VALIDATION", "TEST")
+    for scope, tflist in (("1H-class and below + 4H + 1D (main timeframes)", main_tfs), ("1W (reported separately, small sample)", [t for t in tfs if t == "1w"])):
+        if not tflist:
+            continue
+        full.append("######## %s ########" % scope)
+        for p in (0, 1, 2):
+            full.append("==== %s ====" % nm[p])
+            for tf in tflist:
+                for e in range(3):
+                    g = grp.get((tf, e))
+                    if not g:
+                        continue
+                    tst = g[2]
+                    for s in EX_STRATS:
+                        st = ex_stats(g[p], s)
+                        ta = ex_stats(tst, s)
+                        full.append(_ex_line(ENG_NAMES[e], tf_label(tf), s, st, ta["avg"] if ta else float("nan")))
+            full.append("")
+    # ---- ranking (TEST) -------------------------------------------------------------------
+    full.append("######## RANKING of the four exits per engine x timeframe (primary: TEST avg realized R; DD and n alongside; dev/val shown only to check stability) ########")
+    short.append("RANKING by TEST avg R (best -> worst) | n | DD | dev avg | val avg")
+    best_cnt = {e: {s: 0 for s in EX_STRATS} for e in range(3)}
+    for tf in tfs:
+        for e in range(3):
+            g = grp.get((tf, e))
+            if not g or len(g[2]) < 30:
+                continue
+            cells = []
+            for s in EX_STRATS:
+                st, dv, vl = ex_stats(g[2], s), ex_stats(g[0], s), ex_stats(g[1], s)
+                cells.append((st["avg"], s, st, dv, vl))
+            cells.sort(key=lambda x: -x[0])
+            best_cnt[e][cells[0][1]] += (1 if tf != "1w" else 0)
+            m, z = _ex_paired(g[2], cells[0][1], cells[1][1])
+            parts = ["%d) %s %s %+.3f (n=%d DD %.0f | dev %+.3f val %+.3f)" % (k + 1, c[1], EX_NAMES[c[1]], c[0], c[2]["n"], c[2]["dd"],
+                                                                         c[3]["avg"] if c[3] else float("nan"), c[4]["avg"] if c[4] else float("nan")) for k, c in enumerate(cells)]
+            ln = "  %-8s %-3s | %s | #1 vs #2 paired diff %+.3fR (z %.1f)" % (ENG_NAMES[e], tf_label(tf), " ; ".join(parts), m, z)
+            full.append(ln)
+            short.append("%-8s %-3s %s" % (ENG_NAMES[e], tf_label(tf), " > ".join("%s %+.3f" % (c[1], c[0]) for c in cells)))
+    full.append("")
+    short.append("")
+    # ---- conclusions ---------------------------------------------------------------------
+    full.append("######## OVERALL CONCLUSION (computed from the tables above; z = paired t-stat over identical signals and IGNORES time clustering, so treat |z| < 3 as weak evidence) ########")
+    short.append("CONCLUSION")
+    for e in range(3):
+        pool = {0: [], 1: [], 2: []}
+        for tf in main_tfs:
+            g = grp.get((tf, e))
+            if g:
+                for p in (0, 1, 2):
+                    pool[p] += g[p]
+        if not pool[2]:
+            continue
+        sc = {s: (ex_stats(pool[2], s), ex_stats(pool[0] + pool[1], s)) for s in EX_STRATS}
+        order = sorted(EX_STRATS, key=lambda s: -sc[s][0]["avg"])
+        bst = order[0]
+        m, z = _ex_paired(pool[2], bst, order[1])
+        ln = " %s (main timeframes pooled): TEST avgR  %s | dev+val avgR  %s -> best on TEST: %s %s (margin over #2 %+.3fR, z %.1f); #1 on the most timeframes: %s" % (
+            ENG_NAMES[e], "  ".join("%s %+.3f" % (s, sc[s][0]["avg"]) for s in EX_STRATS),
+            "  ".join("%s %+.3f" % (s, sc[s][1]["avg"]) for s in EX_STRATS), bst, EX_NAMES[bst], m, z,
+            max(best_cnt[e], key=lambda s: best_cnt[e][s]))
+        full.append(ln)
+        short.append(ln)
+        if e == 1:
+            wins = 0
+            tot = 0
+            det = []
+            for tf in main_tfs:
+                g = grp.get((tf, e))
+                if g and len(g[2]) >= 30:
+                    d, zz = _ex_paired(g[2], "A", "D")
+                    tot += 1
+                    wins += 1 if d > 0 else 0
+                    det.append("%s %+.3f(z%.1f)" % (tf_label(tf), d, zz))
+            dp, zp = _ex_paired(pool[2], "A", "D")
+            dv_, zv = _ex_paired(pool[0] + pool[1], "A", "D")
+            ln = " Elite: TP1-only minus Managed, paired avg R on TEST per timeframe: %s | pooled TEST %+.3fR (z %.1f), pooled dev+val %+.3fR (z %.1f) | TP1-only better on TEST in %d of %d timeframes" % (
+                "  ".join(det), dp, zp, dv_, zv, wins, tot)
+            full.append(ln)
+            short.append(ln)
+    full.append(" Same exit for all timeframes? best exit on TEST per timeframe (A TP1-only, B TP2-only, C TP3-only, D Managed):")
+    for e in range(3):
+        row, rowdv = [], []
+        for tf in main_tfs:
+            g = grp.get((tf, e))
+            if g and len(g[2]) >= 30:
+                row.append("%s:%s" % (tf_label(tf), max(EX_STRATS, key=lambda s: ex_stats(g[2], s)["avg"])))
+                rowdv.append("%s:%s" % (tf_label(tf), max(EX_STRATS, key=lambda s: ex_stats(g[0] + g[1], s)["avg"])))
+        full.append("   %-8s TEST %s | dev+val %s" % (ENG_NAMES[e], " ".join(row), " ".join(rowdv)))
+    full.append(" Remember: every figure is gross (no fees, no slippage) and each timeframe is one market period; an exit that wins on TEST but loses on dev and validation is noise, not a rule.")
+    return full, short
+
+
+def ex_write_csv(sig, out_dir):
+    import csv
+    per = _ex_period_fn(sig) if sig else None
+    fmt = lambda x: ("%.6g" % x) if isinstance(x, float) else x
+    ts = lambda ms: datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M") if ms else ""
+    sid = lambda r: "%s|%s|%s|%s|%s" % (r[0], r[1], ENG_NAMES[r[2]], r[3], datetime.fromtimestamp(r[4] / 1000, timezone.utc).strftime("%Y%m%d%H%M"))
+    with open(os.path.join(out_dir, "ex_signals.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["signal_id", "tf", "coin", "engine", "side", "candle_open_utc", "entry", "SL", "TP1", "TP2", "TP3", "risk_pct", "flip_utc",
+                    "reach_ref", "ref_end", "stop_candle_touched_TP1", "stop_candle_touched_TP2", "stop_candle_touched_TP3", "period", "closed_under_all_four"])
+        for r in sig:
+            w.writerow([fmt(x) for x in [sid(r), r[0], r[1], ENG_NAMES[r[2]], r[3], ts(r[4]), r[5], r[6], r[7], r[8], r[9], r[10], ts(r[11]),
+                                         r[12], r[13], r[14], r[15], r[16], ("dev", "val", "test")[per(r)], int(_ex_complete(r))]])
+    with open(os.path.join(out_dir, "ex_trades.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        head = ["signal_id", "tf", "coin", "engine", "side", "period"]
+        for s in "ABC":
+            head += ["%s_exit" % s, "%s_exit_utc" % s, "%s_bars" % s, "%s_R" % s]
+        head += ["D_class", "D_exit_utc", "D_bars", "D_R", "D_stage", "D_R_thirds"]
+        w.writerow(head)
+        for r in sig:
+            row = [sid(r), r[0], r[1], ENG_NAMES[r[2]], r[3], ("dev", "val", "test")[per(r)]]
+            for s in "ABC":
+                b = EX_BASE[s]
+                row += [r[b], ts(r[b + 1]), r[b + 2], r[b + 3]]
+            row += [r[29], ts(r[30]), r[31], r[32], r[33], r[34]]
+            w.writerow([fmt(x) for x in row])
+
+
+def run_exits():
+    invalid = [tf for tf in EX_TFS if tf not in BT_CAPS]
+    if invalid:
+        raise SystemExit("Unsupported EX_TFS: %s" % ", ".join(invalid))
+    if DATA_SOURCE != "mexc":
+        print("ERROR: the exit study needs DATA_SOURCE=mexc")
+        sys.exit(1)
+    now_ts = time.time()
+    syms = get_symbols()
+    if not syms:
+        print("symbol list failed: %s" % LAST_ERR[0])
+        sys.exit(1)
+    tk = mexc_get("/api/v1/contract/ticker")
+    vol = {}
+    for t_ in (tk.get("data") if isinstance(tk, dict) else None) or []:
+        try:
+            vol[str(t_["symbol"])] = float(t_.get("amount24") or 0)
+        except (KeyError, ValueError, TypeError):
+            pass
+    coins = sorted(syms, key=lambda x: -vol.get(x, 0))
+    if BT_COINS > 0:
+        coins = coins[:BT_COINS]
+    print("exit study: %d coins, timeframes %s, FIX entry only, no fees" % (len(coins), ",".join(EX_TFS)))
+    htf_days = max([BT_CAPS[tf] for tf in EX_TFS] + [400]) + 60
+    from concurrent.futures import ProcessPoolExecutor
+    sig, counters, pending = [], {}, []
+    fetch_summary = {tf: {"jobs": 0, "bars": 0, "short": 0} for tf in EX_TFS}
+    fu_tf, fu_info, return_counts = {}, {}, []
+    t0 = time.time()
+
+    def harvest(block):
+        for fu in list(pending):
+            if block or fu.done():
+                pending.remove(fu)
+                try:
+                    tr, cn = fu.result()
+                except Exception as err:
+                    info = fu_info.get(fu, ("?", fu_tf.get(fu, "?")))
+                    print("worker error (%s %s): %s" % (info[0], info[1], err))
+                    continue
+                sig.extend(tr)
+                return_counts.append((fu_tf[fu], cn))
+
+    with ProcessPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as ex:
+        for idx, sym in enumerate(coins):
+            htf = fetch_hist(sym, "4h", htf_days, now_ts)
+            if len(htf) < 100:
+                continue
+            for tf in EX_TFS:
+                rows = fetch_hist(sym, tf, BT_CAPS[tf], now_ts)
+                fetch_summary[tf]["bars"] += len(rows)
+                if len(rows) < BT_MIN_BARS:
+                    fetch_summary[tf]["short"] += 1
+                    continue
+                fetch_summary[tf]["jobs"] += 1
+                fu = ex.submit(ex_compute, (sym, syms[sym]["name"], tf, rows, htf))
+                fu_tf[fu] = tf
+                fu_info[fu] = (sym, tf)
+                pending.append(fu)
+            if idx % 10 == 9:
+                print("  fetched %d/%d coins (%d s)" % (idx + 1, len(coins), time.time() - t0))
+            harvest(False)
+        harvest(True)
+    for tf, cn in return_counts:
+        agg = counters.setdefault(tf, {})
+        for k, v in cn.items():
+            agg[k] = agg.get(k, 0) + v
+    print("exit study finished in %d s | %d signals" % (time.time() - t0, len(sig)))
+    full, short = ex_report(sig, counters, len(coins), fetch_summary)
+    text = "\n".join(full)
+    print("\n" + text[:6000] + "\n... (full report in ex_report.txt)")
+    try:
+        with open(os.path.join(EX_OUT_DIR, "ex_report.txt"), "w") as f:
+            f.write(text)
+        ex_write_csv(sig, EX_OUT_DIR)
+        print("saved ex_report.txt, ex_signals.csv, ex_trades.csv")
+    except Exception as err:
+        print("could not save files:", err)
+    chunk = ""
+    for ln in short:
+        if len(chunk) + len(ln) > 3500:
+            tg_send(chunk)
+            chunk = ""
+        chunk += ln + "\n"
+    if chunk.strip():
+        tg_send(chunk)
+
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a and a[0] == "--test-telegram":
@@ -2796,6 +3266,8 @@ if __name__ == "__main__":
         run_study()
     elif a and a[0] == "--backtest":
         run_backtest()
+    elif a and a[0] == "--exits":
+        run_exits()
     elif a and a[0] == "--check" and len(a) >= 3:
         check(a[1].upper(), a[2].lower())
     elif a and a[0] == "--once":
@@ -2803,3 +3275,5 @@ if __name__ == "__main__":
     else:
         start_health_server()
         run_forever()
+
+    
